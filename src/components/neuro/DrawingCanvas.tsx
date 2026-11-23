@@ -18,7 +18,11 @@ export function DrawingCanvas({
   busy = false,
 }: {
   task: DrawingTask;
-  onFinish: (metrics: DrawingMetrics, blob: Blob) => void;
+  onFinish: (
+    metrics: DrawingMetrics,
+    blob: Blob,
+    strokes: StrokePoint[][],
+  ) => void;
   busy?: boolean;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -188,6 +192,40 @@ export function DrawingCanvas({
 
     const final = computeMetrics(strokesRef.current);
 
+    // TEMPORARY: Live timestamp sampling diagnostic
+    const allPoints = strokesRef.current.flat();
+
+    const intervals: number[] = [];
+
+    for (let i = 1; i < allPoints.length; i++) {
+      const dt = allPoints[i].t - allPoints[i - 1].t;
+
+      if (dt > 0) {
+        intervals.push(dt);
+      }
+    }
+
+    if (intervals.length > 0) {
+      const sorted = [...intervals].sort((a, b) => a - b);
+
+      const average =
+        intervals.reduce((sum, value) => sum + value, 0) /
+        intervals.length;
+
+      console.log("========== LIVE TIMESTAMP DIAGNOSTIC ==========");
+      console.log("Total points:", allPoints.length);
+      console.log("Valid intervals:", intervals.length);
+      console.log("Average interval (ms):", average);
+      console.log("Minimum interval (ms):", sorted[0]);
+      console.log(
+        "Median interval (ms):",
+        sorted[Math.floor(sorted.length / 2)],
+      );
+      console.log("Maximum interval (ms):", sorted[sorted.length - 1]);
+      console.log("First 15 intervals:", intervals.slice(0, 15));
+      console.log("===============================================");
+    }
+
     const exportCanvas = document.createElement("canvas");
 
     exportCanvas.width = canvas.width;
@@ -232,9 +270,14 @@ export function DrawingCanvas({
       ctx.stroke();
     }
 
+    // Copy strokes so later canvas changes cannot modify this submission.
+    const finalStrokes = strokesRef.current.map((stroke) =>
+      stroke.map((point) => ({ ...point })),
+    );
+
     exportCanvas.toBlob((blob) => {
       if (blob) {
-        onFinish(final, blob);
+        onFinish(final, blob, finalStrokes);
       }
     }, "image/png");
   };

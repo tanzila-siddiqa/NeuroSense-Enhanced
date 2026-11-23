@@ -1,34 +1,60 @@
 
+import type { StrokePoint } from "@/lib/drawing";
+
 const ML_API_URL =
   import.meta.env["VITE_ML_API_URL"] || "http://127.0.0.1:8000";
+
 const VOICE_API_URL = "https://neurosense-voice.onrender.com";
 
 export interface MLPrediction {
   modality: "drawing" | "voice";
   task?: string;
-
-  // Values returned to the frontend are percentages: 0–100
   probability: number;
   confidence?: number;
-
-  // Screening score shown in the UI: 0–100
   screening_score?: number;
-
   screening_band?: {
     key: "lower" | "intermediate" | "higher" | string;
     label: string;
   };
-
+  p_static?: number;
+  p_kinematic?: number;
+  selected_kinematic_weight?: number;
+  selected_static_weight?: number;
+  kinematic_confidence?: number;
+  static_confidence?: number;
+  model_disagreement?: number;
+  inconclusive?: boolean;
+  high_disagreement?: boolean;
+  status?: string;
+  weight_comparison?: Array<{
+    kinematic_weight: number | string;
+    static_weight: number | string;
+    fused_probability: number;
+  }>;
+  fusion_method?: string;
   label: string;
   is_demo: boolean;
   disclaimer: string;
 }
 
-/**
- * Render can take a while to wake up after being idle.
- * We allow enough time for the first request, but automatically retry
- * temporary/network failures so the user does not have to repeat the task.
- */
+function toPercentage(value: unknown): number | undefined {
+  const number = Number(value);
+
+  if (!Number.isFinite(number)) return undefined;
+
+  return number >= 0 && number <= 1
+    ? number * 100
+    : number;
+}
+
+function toBoolean(value: unknown): boolean {
+  return (
+    value === true ||
+    value === 1 ||
+    value === "true"
+  );
+}
+
 async function fetchWithRetry(
   url: string,
   options: RequestInit,
@@ -52,16 +78,20 @@ async function fetchWithRetry(
 
       window.clearTimeout(timeout);
 
-      // Retry temporary server errors.
       if (
-        (response.status === 502 ||
+        (
+          response.status === 502 ||
           response.status === 503 ||
           response.status === 504 ||
-          response.status === 429) &&
+          response.status === 429
+        ) &&
         attempt < retries
       ) {
         await new Promise((resolve) =>
-          window.setTimeout(resolve, 1000 * (attempt + 1)),
+          window.setTimeout(
+            resolve,
+            1000 * (attempt + 1),
+          ),
         );
         continue;
       }
@@ -73,7 +103,10 @@ async function fetchWithRetry(
 
       if (attempt < retries) {
         await new Promise((resolve) =>
-          window.setTimeout(resolve, 1000 * (attempt + 1)),
+          window.setTimeout(
+            resolve,
+            1000 * (attempt + 1),
+          ),
         );
         continue;
       }
@@ -82,7 +115,9 @@ async function fetchWithRetry(
 
   throw lastError instanceof Error
     ? lastError
-    : new Error("Unable to connect to the NeuroSense ML service.");
+    : new Error(
+        "Unable to connect to the NeuroSense ML service.",
+      );
 }
 
 async function parseResponse(res: Response) {
@@ -97,13 +132,13 @@ async function parseResponse(res: Response) {
     try {
       data = text ? JSON.parse(text) : {};
     } catch {
-      // ignore JSON parse failure
+      // Ignore JSON parse failure.
     }
 
     throw new Error(
       data?.detail ||
-        text ||
-        `ML API error (${res.status})`,
+      text ||
+      `ML API error (${res.status})`,
     );
   }
 
@@ -121,10 +156,7 @@ async function parseResponse(res: Response) {
     );
   }
 }
-/**
- * Wake up the Render ML service before the user reaches analysis.
- * This is intentionally fire-and-forget.
- */
+
 export function warmUpML() {
   if (!ML_API_URL) return;
 
@@ -139,14 +171,19 @@ export function warmUpML() {
 export async function predictDrawing(
   blob: Blob,
   task: "spiral" | "circle" | "meander",
+  strokes: StrokePoint[][],
 ): Promise<MLPrediction> {
   const form = new FormData();
 
-  form.append(
-    "file",
-    blob,
-    `${task}.png`,
-  );
+  form.append("file", blob, `${task}.png`);
+
+  if (!strokes || strokes.length === 0) {
+    throw new Error(
+      `${task} trajectory data is missing. Please redraw the task.`,
+    );
+  }
+
+  form.append("strokes", JSON.stringify(strokes));
 
   const res = await fetchWithRetry(
     `${ML_API_URL}/predict/drawing?task=${encodeURIComponent(task)}`,
@@ -158,21 +195,92 @@ export async function predictDrawing(
 
   const data = await parseResponse(res);
 
-  const probability = Number(data.probability);
-  const confidence = Number(data.confidence);
+  console.log(
+    "[DRAWING API] Full backend response:",
+    data,
+  );
+
+  const probability = toPercentage(data.probability);
+  const confidence = toPercentage(data.confidence);
+
+  if (probability === undefined) {
+    throw new Error(
+      "Drawing ML returned an invalid probability.",
+    );
+  }
+
+  const staticProbability = toPercentage(
+    data.p_static ?? data.static_probability,
+  );
+
+  const kinematicProbability = toPercentage(
+    data.p_kinematic ?? data.kinematic_probability,
+  );
+
+  // Respect the backend's inconclusive decision.
+  // High model disagreement is retained separately as a warning.
+  const statusIsInconclusive =
+    String(data.status ?? "").toLowerCase() ===
+    "inconclusive";
+
+  const labelFromBackend = String(
+    data.label ?? data.prediction ?? "unknown",
+  ).toLowerCase();
+
+  const inconclusive =
+    toBoolean(data.inconclusive) ||
+    statusIsInconclusive ||
+    labelFromBackend === "inconclusive";
+
+  const modelDisagreement = toPercentage(
+    data.model_disagreement,
+  );
+
+  const label = inconclusive
+    ? "inconclusive"
+    : String(data.label ?? data.prediction ?? "unknown");
 
   return {
     ...data,
+
     modality: "drawing",
     task,
-    probability: Number.isFinite(probability)
-      ? probability * 100
-      : 0,
-    confidence: Number.isFinite(confidence)
-      ? confidence * 100
-      : undefined,
-    label: String(data.label ?? data.prediction ?? "unknown"),
+
+    probability,
+    confidence,
+
+    p_static: staticProbability,
+    p_kinematic: kinematicProbability,
+
+    selected_kinematic_weight: toPercentage(
+      data.selected_kinematic_weight,
+    ),
+
+    selected_static_weight: toPercentage(
+      data.selected_static_weight,
+    ),
+
+    kinematic_confidence: toPercentage(
+      data.kinematic_confidence,
+    ),
+
+    static_confidence: toPercentage(
+      data.static_confidence,
+    ),
+
+    model_disagreement: modelDisagreement,
+
+    inconclusive,
+    high_disagreement: toBoolean(data.high_disagreement),
+
+    status: inconclusive
+      ? "inconclusive"
+      : String(data.status ?? "available"),
+
+    label,
+
     is_demo: Boolean(data.is_demo),
+
     disclaimer:
       data.disclaimer ??
       "AI screening estimate only — not a medical diagnosis.",
@@ -217,7 +325,9 @@ export async function predictVoice(
   const rawProbability = Number(data.probability);
 
   if (!Number.isFinite(rawProbability)) {
-    throw new Error("Voice ML returned an invalid probability.");
+    throw new Error(
+      "Voice ML returned an invalid probability.",
+    );
   }
 
   const probability = rawProbability * 100;
@@ -255,9 +365,7 @@ export async function predictVoice(
     modality: "voice",
 
     label: String(
-      data.label ??
-        data.prediction ??
-        "unknown",
+      data.label ?? data.prediction ?? "unknown",
     ),
 
     probability,
@@ -270,7 +378,6 @@ export async function predictVoice(
         ) * 100,
 
     screening_score: screeningScore,
-
     screening_band: screeningBand,
 
     is_demo: Boolean(data.is_demo),
