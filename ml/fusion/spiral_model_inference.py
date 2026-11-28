@@ -17,7 +17,7 @@ from ml.fusion.drawing_task_fusion import select_dynamic_weights
 ROOT = Path(__file__).resolve().parents[2]
 
 IMAGE_CHECKPOINT = (
-    ROOT / "ml/experiments/image_model_comparison/drawing_spiral_convnext_tiny.pt"
+    ROOT / "ml/models/drawing_spiral_convnext_tiny.pt"
 )
 
 MODEL_DIR = ROOT / "ml/models/three_task_deep_comparison/spiral"

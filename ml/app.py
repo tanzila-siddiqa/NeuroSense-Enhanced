@@ -737,79 +737,100 @@ async def predict_voice(
             flush=True,
         )
 
-        blob = _load_voice()
+        loaded_model = _load_voice()
 
         print(
             "[VOICE DEBUG] Voice model loaded.",
             flush=True,
         )
 
-        pipeline = blob.get("pipeline")
+        # Support both formats:
+        # 1. A model bundle containing {"pipeline": model, ...}
+        # 2. The raw estimator saved by train_voice.py
+        if isinstance(loaded_model, dict):
+            pipeline = loaded_model.get("pipeline")
+            saved_classes = loaded_model.get(
+                "classes",
+                ["healthy", "parkinson"],
+            )
+        else:
+            pipeline = loaded_model
+            saved_classes = ["healthy", "parkinson"]
 
         if pipeline is None:
             raise ValueError(
                 "Voice model pipeline is missing."
             )
 
-        classes = blob.get(
-            "classes",
-            ["healthy", "parkinson"],
-        )
-
         X = feats.reshape(1, -1)
 
         print(
-            "[VOICE DEBUG] Starting SVM prediction...",
+            "[VOICE DEBUG] Starting voice prediction...",
             flush=True,
         )
 
-        prediction_index = int(
-            pipeline.predict(X)[0]
-        )
+        predicted_value = pipeline.predict(X)[0]
 
         print(
-            "[VOICE DEBUG] SVM prediction completed.",
+            "[VOICE DEBUG] Voice prediction completed.",
             flush=True,
         )
 
-        prediction = classes[prediction_index]
+        # The training script uses:
+        # healthy = 0, parkinson = 1.
+        # Prefer the estimator's actual class labels.
+        model_classes = list(
+            getattr(pipeline, "classes_", saved_classes)
+        )
+
+        parkinson_index = None
+
+        for index, class_value in enumerate(model_classes):
+            class_text = str(class_value).strip().lower()
+
+            if class_text in {"1", "parkinson", "parkinsons", "pd"}:
+                parkinson_index = index
+                break
+
+        if parkinson_index is None:
+            raise ValueError(
+                "Unable to identify the Parkinson's class "
+                f"in model classes: {model_classes}"
+            )
 
         probability = None
-
-        print(
-            "[VOICE DEBUG] Checking probability...",
-            flush=True,
-        )
+        confidence = None
 
         if hasattr(pipeline, "predict_proba"):
-
             probabilities = pipeline.predict_proba(X)[0]
 
-            parkinson_index = None
+            probability = float(
+                probabilities[parkinson_index]
+            )
 
-            for index, class_name in enumerate(classes):
-
-                if str(class_name).lower() == "parkinson":
-                    parkinson_index = index
-                    break
-
-            if parkinson_index is not None:
-                probability = float(
-                    probabilities[parkinson_index]
-                )
+            # Maximum calibrated class probability, returned
+            # separately for confidence-based Stage 2 fusion.
+            confidence = float(np.max(probabilities))
 
             print(
                 "[VOICE DEBUG] probabilities=",
                 probabilities.tolist(),
                 flush=True,
             )
+        else:
+            # Fallback for a model without predict_proba.
+            predicted_text = str(predicted_value).strip().lower()
+            is_parkinson = predicted_text in {
+                "1", "parkinson", "parkinsons", "pd"
+            }
+            probability = 1.0 if is_parkinson else 0.0
+            confidence = 1.0
 
-        if probability is None:
-
-            if str(prediction).lower() == "parkinson":
-                probability = 1.0
-            else:
-                probability = 0.0
+        prediction_text = str(predicted_value).strip().lower()
+        if prediction_text in {"1", "parkinson", "parkinsons", "pd"}:
+            prediction = "parkinson"
+        else:
+            prediction = "healthy"
 
         print(
             "[VOICE] prediction="
@@ -842,6 +863,7 @@ async def predict_voice(
             "prediction": prediction,
             "label": prediction,
             "probability": probability,
+            "confidence": confidence,
             "screening_score": probability,
             "screening_band": screening_band,
             "feature_count": int(feats.shape[0]),

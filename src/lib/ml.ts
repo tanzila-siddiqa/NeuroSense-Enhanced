@@ -1,4 +1,3 @@
-
 import type { StrokePoint } from "@/lib/drawing";
 
 const ML_API_URL =
@@ -217,8 +216,6 @@ export async function predictDrawing(
     data.p_kinematic ?? data.kinematic_probability,
   );
 
-  // Respect the backend's inconclusive decision.
-  // High model disagreement is retained separately as a warning.
   const statusIsInconclusive =
     String(data.status ?? "").toLowerCase() ===
     "inconclusive";
@@ -322,34 +319,34 @@ export async function predictVoice(
     );
   }
 
-  const rawProbability = Number(data.probability);
+  // Backend returns Parkinson's class probability (class 1).
+  const probability = toPercentage(data.probability);
 
-  if (!Number.isFinite(rawProbability)) {
+  if (probability === undefined) {
     throw new Error(
-      "Voice ML returned an invalid probability.",
+      "Voice ML returned an invalid Parkinson's probability.",
     );
   }
 
-  const probability = rawProbability * 100;
+  // Voice confidence is returned separately by the backend.
+  const confidence =
+    data.confidence != null
+      ? toPercentage(data.confidence)
+      : Math.max(probability, 100 - probability);
 
-  const rawScreeningScore = Number(
-    data.screening_score ?? rawProbability,
-  );
-
-  const screeningScore = Number.isFinite(rawScreeningScore)
-    ? rawScreeningScore * 100
-    : probability;
-
-  const rawConfidence = Number(data.confidence);
+  const screeningScore =
+    data.screening_score != null
+      ? toPercentage(data.screening_score)
+      : probability;
 
   const screeningBand =
     data.screening_band ??
-    (screeningScore < 70
+    (screeningScore! < 70
       ? {
           key: "lower",
           label: "Lower screening score",
         }
-      : screeningScore < 90
+      : screeningScore! < 90
         ? {
             key: "intermediate",
             label: "Intermediate screening score",
@@ -358,6 +355,11 @@ export async function predictVoice(
             key: "higher",
             label: "Higher screening score",
           });
+
+  console.log("[VOICE API] Dynamic fusion inputs:", {
+    probability,
+    confidence,
+  });
 
   return {
     ...data,
@@ -370,12 +372,7 @@ export async function predictVoice(
 
     probability,
 
-    confidence: Number.isFinite(rawConfidence)
-      ? rawConfidence * 100
-      : Math.max(
-          rawProbability,
-          1 - rawProbability,
-        ) * 100,
+    confidence,
 
     screening_score: screeningScore,
     screening_band: screeningBand,
