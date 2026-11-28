@@ -1,0 +1,10 @@
+participant_id,source_file,data_origin,task,true_label,predicted_label,predicted_probability,threshold
+029_HC_SPIR_R,ml\kinematics\synthetic_circle\healthy\029_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,circle,0,0,0.43177154660224915,0.5
+037_HC_SPIR_R,ml\kinematics\synthetic_circle\healthy\037_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,circle,0,1,0.5905153751373291,0.5
+047_HC_SPIR_R,ml\kinematics\synthetic_circle\healthy\047_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,circle,0,1,0.588858962059021,0.5
+053_HC_SPIR_R,ml\kinematics\synthetic_circle\healthy\053_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,circle,0,0,0.270734041929245,0.5
+054_HC_SPIR_R,ml\kinematics\synthetic_circle\healthy\054_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,circle,0,1,0.581498920917511,0.5
+001_PD_SPIR_R,ml\kinematics\synthetic_circle\parkinson\001_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,circle,1,0,0.3176579475402832,0.5
+004_PD_SPIR_R,ml\kinematics\synthetic_circle\parkinson\004_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,circle,1,1,0.5295795798301697,0.5
+021_PD_SPIR_R,ml\kinematics\synthetic_circle\parkinson\021_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,circle,1,1,0.5195155143737793,0.5
+024_PD_SPIR_R,ml\kinematics\synthetic_circle\parkinson\024_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,circle,1,1,0.6103631854057312,0.5

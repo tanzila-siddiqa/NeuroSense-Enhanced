@@ -1,0 +1,31 @@
+{
+  "loss": 0.8906594974803739,
+  "accuracy": 0.85,
+  "precision": 0.7272727272727273,
+  "recall": 1.0,
+  "f1": 0.8421052631578947,
+  "confusion_matrix": [
+    [
+      18,
+      6
+    ],
+    [
+      0,
+      16
+    ]
+  ],
+  "roc_auc": 0.9192708333333334,
+  "n_test": 40,
+  "task": "spiral",
+  "architecture": "convnext_tiny",
+  "image_size": 224,
+  "seed": 42,
+  "epochs_completed": 30,
+  "train_images": 184,
+  "val_images": 40,
+  "test_images": 40,
+  "train_participants": 46,
+  "val_participants": 10,
+  "test_participants": 10,
+  "augmented_train_images": 0
+}

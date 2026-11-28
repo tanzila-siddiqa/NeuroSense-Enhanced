@@ -1,0 +1,32 @@
+{
+    "task": "spiral",
+    "selected_architecture": "1D-CNN",
+    "selection_method": "Highest weighted validation score",
+    "weighted_validation_score": 0.9994427783961545,
+    "validation_loss": 0.04462456330657005,
+    "best_epoch": 79,
+    "selection_threshold": 0.5,
+    "seed": 42,
+    "test_evaluated": true,
+    "test_metrics": {
+        "accuracy": 1.0,
+        "precision": 1.0,
+        "sensitivity": 1.0,
+        "specificity": 1.0,
+        "balanced_accuracy": 1.0,
+        "roc_auc": 1.0,
+        "f1_score": 1.0,
+        "brier_score": 0.012547983752498125,
+        "brier_skill": 0.9874520162475019,
+        "true_negative": 5,
+        "false_positive": 0,
+        "false_negative": 0,
+        "true_positive": 4,
+        "weighted_validation_score": 0.9987452016247502,
+        "task": "spiral",
+        "selected_architecture": "1D-CNN",
+        "test_loss": 0.07875556498765945,
+        "test_sample_count": 9,
+        "evaluation_split": "test"
+    }
+}

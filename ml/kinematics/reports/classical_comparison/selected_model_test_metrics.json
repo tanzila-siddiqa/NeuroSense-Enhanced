@@ -1,0 +1,23 @@
+{
+    "model": "XGBoost",
+    "split": "test",
+    "accuracy": 0.7777777777777778,
+    "sensitivity": 0.5,
+    "specificity": 1.0,
+    "precision": 1.0,
+    "f1": 0.6666666666666666,
+    "balanced_accuracy": 0.75,
+    "roc_auc": 1.0,
+    "brier_score": 0.16561002212805886,
+    "tn": 5,
+    "fp": 0,
+    "fn": 2,
+    "tp": 2,
+    "accuracy_ci_lower": 0.39990642628368794,
+    "accuracy_ci_upper": 0.9718550265221018,
+    "sensitivity_ci_lower": 0.067585986488543,
+    "sensitivity_ci_upper": 0.932414013511457,
+    "specificity_ci_lower": 0.47817624989501856,
+    "specificity_ci_upper": 1.0,
+    "selected_model": "XGBoost"
+}

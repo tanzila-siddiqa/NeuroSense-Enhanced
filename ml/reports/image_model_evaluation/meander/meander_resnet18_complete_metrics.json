@@ -1,0 +1,78 @@
+{
+    "task": "meander",
+    "architecture": "resnet18",
+    "validation": {
+        "accuracy": 0.975,
+        "precision": 0.9523809523809523,
+        "sensitivity": 1.0,
+        "recall": 1.0,
+        "specificity": 0.95,
+        "balanced_accuracy": 0.975,
+        "f1": 0.975609756097561,
+        "roc_auc": 1.0,
+        "brier_score": 0.016886613211279045,
+        "confusion_matrix": [
+            [
+                19,
+                1
+            ],
+            [
+                0,
+                20
+            ]
+        ],
+        "n_images": 40,
+        "n_participants": 10,
+        "confidence_intervals_95": {
+            "accuracy": {
+                "lower_95": 0.925,
+                "upper_95": 1.0
+            },
+            "sensitivity": {
+                "lower_95": 1.0,
+                "upper_95": 1.0
+            },
+            "specificity": {
+                "lower_95": 0.85,
+                "upper_95": 1.0
+            }
+        }
+    },
+    "test": {
+        "accuracy": 0.875,
+        "precision": 0.7619047619047619,
+        "sensitivity": 1.0,
+        "recall": 1.0,
+        "specificity": 0.7916666666666666,
+        "balanced_accuracy": 0.8958333333333333,
+        "f1": 0.8648648648648649,
+        "roc_auc": 0.96875,
+        "brier_score": 0.10816411634221892,
+        "confusion_matrix": [
+            [
+                19,
+                5
+            ],
+            [
+                0,
+                16
+            ]
+        ],
+        "n_images": 40,
+        "n_participants": 10,
+        "confidence_intervals_95": {
+            "accuracy": {
+                "lower_95": 0.725,
+                "upper_95": 0.975
+            },
+            "sensitivity": {
+                "lower_95": 1.0,
+                "upper_95": 1.0
+            },
+            "specificity": {
+                "lower_95": 0.5416666666666666,
+                "upper_95": 0.9583333333333334
+            }
+        }
+    }
+}

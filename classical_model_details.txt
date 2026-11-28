@@ -1,0 +1,338 @@
+
+========== TASKS | Line 67 ==========
+    BASE_DIR / "ml" / "models"
+    / "three_task_classical_comparison"
+)
+
+TASKS = ["spiral", "circle", "meander"]
+
+RANDOM_STATE = 42
+
+WEIGHTS = {
+    "sensitivity": 0.20,
+    "specificity": 0.20,
+    "balanced_accuracy": 0.15,
+    "roc_auc": 0.15,
+    "f1": 0.10,
+    "brier_score": 0.10,
+    "accuracy": 0.05,
+    "precision": 0.05,
+}
+
+assert abs(sum(WEIGHTS.values()) - 1.0) < 1e-9
+
+
+# =========================================================
+# 2. OUTPUT DIRECTORIES
+
+========== TASKS | Line 1235 ==========
+def main():
+
+    print("\nTHREE-TASK CLASSICAL MODEL COMPARISON")
+
+    print("Tasks: Spiral, Circle and Meander")
+
+    print("Models: Random Forest, SVM, KNN, Decision Tree,")
+    print("        Naive Bayes and XGBoost")
+
+    if not MANIFEST_FILE.exists():
+        raise FileNotFoundError(
+            f"Three-task manifest not found: {MANIFEST_FILE}"
+        )
+
+    manifest = pd.read_csv(MANIFEST_FILE)
+
+    required_columns = {
+        "participant_id",
+        "label",
+        "split",
+        "task",
+        "file_path",
+        "data_origin",
+        "file_exists",
+
+========== TASKS | Line 1283 ==========
+        )
+
+    summaries = []
+
+    for task in TASKS:
+
+        summary = run_task_comparison(
+            task,
+            manifest
+        )
+
+        summaries.append(summary)
+
+    # Save overall summary.
+    summary_df = pd.DataFrame(summaries)
+
+    REPORT_ROOT.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    summary_df.to_csv(
+        REPORT_ROOT / "three_task_classical_summary.csv",
+        index=False
+
+========== def load | Line 326 ==========
+
+    return path
+
+
+def load_task_records(task_manifest):
+
+    records = []
+
+    for _, row in task_manifest.iterrows():
+
+        file_path = resolve_file_path(
+            row["file_path"]
+        )
+
+        df = pd.read_csv(file_path)
+
+        features = extract_features(df)
+
+        records.append({
+
+            "participant_id": str(row["participant_id"]),
+
+            "label": str(row["label"]).upper(),
+
+
+========== def load | Line 362 ==========
+# =========================================================
+# 5. LOAD SPIRAL TRAINING AUGMENTATIONS
+# =========================================================
+
+def load_spiral_augmentations(task_manifest):
+
+    records = []
+
+    if not AUGMENTED_DIR.exists():
+        print("[WARNING] Spiral augmentation directory missing.")
+        return records
+
+    train_ids = set(
+        task_manifest.loc[
+            task_manifest["split"].astype(str).str.lower()
+            == "train",
+            "participant_id"
+        ].astype(str)
+    )
+
+    for file in sorted(AUGMENTED_DIR.glob("*.csv")):
+
+        df = pd.read_csv(file)
+
+
+========== def prepare | Line 456 ==========
+# =========================================================
+# 6. PREPARE FEATURE ARRAYS
+# =========================================================
+
+def prepare_arrays(records, feature_columns):
+
+    X = pd.DataFrame(
+        [
+            record["features"]
+            for record in records
+        ],
+        columns=feature_columns
+    )
+
+    labels = [
+        record["label"]
+        for record in records
+    ]
+
+    unexpected = set(labels) - {"HC", "PD"}
+
+    if unexpected:
+        raise ValueError(
+            f"Unexpected labels: {unexpected}"
+
+========== def evaluate | Line 578 ==========
+# =========================================================
+# 9. MODEL EVALUATION
+# =========================================================
+
+def evaluate_model(
+    model,
+    X,
+    y,
+    split_name,
+    model_name,
+    report_dir
+):
+
+    probabilities = model.predict_proba(X)[:, 1]
+
+    predictions = (
+        probabilities >= 0.5
+    ).astype(int)
+
+    tn, fp, fn, tp = confusion_matrix(
+        y,
+        predictions,
+        labels=[0, 1]
+    ).ravel()
+
+========== def calculate | Line 770 ==========
+# =========================================================
+# 10. WEIGHTED VALIDATION SCORING
+# =========================================================
+
+def calculate_weighted_score(results_df):
+
+    results_df = results_df.copy()
+
+    results_df["roc_auc"] = pd.to_numeric(
+        results_df["roc_auc"],
+        errors="coerce"
+    ).fillna(0)
+
+    results_df["brier_score_score"] = (
+        1.0 - results_df["brier_score"]
+    )
+
+    results_df["weighted_score"] = (
+
+        results_df["sensitivity"]
+        * WEIGHTS["sensitivity"]
+
+        + results_df["specificity"]
+        * WEIGHTS["specificity"]
+
+========== def main | Line 1231 ==========
+# =========================================================
+# 12. MAIN
+# =========================================================
+
+def main():
+
+    print("\nTHREE-TASK CLASSICAL MODEL COMPARISON")
+
+    print("Tasks: Spiral, Circle and Meander")
+
+    print("Models: Random Forest, SVM, KNN, Decision Tree,")
+    print("        Naive Bayes and XGBoost")
+
+    if not MANIFEST_FILE.exists():
+        raise FileNotFoundError(
+            f"Three-task manifest not found: {MANIFEST_FILE}"
+        )
+
+    manifest = pd.read_csv(MANIFEST_FILE)
+
+    required_columns = {
+        "participant_id",
+        "label",
+        "split",
+
+========== RandomForestClassifier | Line 16 ==========
+
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.svm import SVC
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.naive_bayes import GaussianNB
+
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    roc_auc_score,
+    brier_score_loss,
+    confusion_matrix,
+)
+
+from sklearn.calibration import calibration_curve
+
+from xgboost import XGBClassifier
+
+========== RandomForestClassifier | Line 494 ==========
+def build_classical_models():
+
+    return {
+
+        "Random Forest": RandomForestClassifier(
+            n_estimators=400,
+            max_depth=5,
+            min_samples_leaf=2,
+            class_weight="balanced",
+            random_state=RANDOM_STATE,
+            n_jobs=1,
+        ),
+
+        "SVM": SVC(
+            kernel="rbf",
+            C=1,
+            probability=True,
+            class_weight="balanced",
+            random_state=RANDOM_STATE,
+        ),
+
+        "KNN": KNeighborsClassifier(
+            n_neighbors=5,
+            weights="distance",
+
+========== SVC | Line 17 ==========
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.svm import SVC
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.naive_bayes import GaussianNB
+
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    roc_auc_score,
+    brier_score_loss,
+    confusion_matrix,
+)
+
+from sklearn.calibration import calibration_curve
+
+from xgboost import XGBClassifier
+
+
+========== SVC | Line 503 ==========
+            random_state=RANDOM_STATE,
+            n_jobs=1,
+        ),
+
+        "SVM": SVC(
+            kernel="rbf",
+            C=1,
+            probability=True,
+            class_weight="balanced",
+            random_state=RANDOM_STATE,
+        ),
+
+        "KNN": KNeighborsClassifier(
+            n_neighbors=5,
+            weights="distance",
+            n_jobs=1,
+        ),
+
+        "Decision Tree": DecisionTreeClassifier(
+            max_depth=4,
+            min_samples_leaf=3,
+            class_weight="balanced",
+            random_state=RANDOM_STATE,
+        ),

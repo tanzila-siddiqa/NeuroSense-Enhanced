@@ -1,0 +1,7 @@
+task,label,average_speed,speed_variability,average_acceleration,average_jerk
+circle,HC,0.8354,0.5379,4.562,76.1435
+circle,PD,0.7062,0.4374,3.5947,50.544
+meander,HC,0.2719,0.1317,1.3878,23.6386
+meander,PD,0.2411,0.1368,1.3171,22.3861
+spiral,HC,0.5679,0.1851,2.0636,23.4812
+spiral,PD,0.4914,0.2292,2.0126,28.311

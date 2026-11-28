@@ -1,0 +1,23 @@
+{
+    "model": "Random Forest",
+    "split": "test",
+    "accuracy": 0.3333333333333333,
+    "sensitivity": 0.0,
+    "specificity": 0.6,
+    "precision": 0.0,
+    "f1": 0.0,
+    "balanced_accuracy": 0.3,
+    "roc_auc": 0.55,
+    "brier_score": 0.2913021046577068,
+    "tn": 3,
+    "fp": 2,
+    "fn": 4,
+    "tp": 0,
+    "accuracy_ci_lower": 0.07485463141969183,
+    "accuracy_ci_upper": 0.7007049437914596,
+    "sensitivity_ci_lower": 0.0,
+    "sensitivity_ci_upper": 0.6023646356164746,
+    "specificity_ci_lower": 0.14663279963467318,
+    "specificity_ci_upper": 0.9472550494736831,
+    "selected_model": "Random Forest"
+}

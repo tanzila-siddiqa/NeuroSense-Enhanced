@@ -1,0 +1,4 @@
+accuracy,precision,sensitivity,specificity,balanced_accuracy,roc_auc,f1_score,brier_score,brier_skill,true_negative,false_positive,false_negative,true_positive,weighted_validation_score,task,selected_architecture,test_loss,test_sample_count,evaluation_split
+1.0,1.0,1.0,1.0,1.0,1.0,1.0,0.012547983752498125,0.9874520162475019,5,0,0,4,0.9987452016247502,spiral,1D-CNN,0.07875556498765945,9,test
+0.5555555555555556,0.5,0.75,0.4,0.575,0.5,0.6,0.2625440118773381,0.7374559881226619,2,3,1,3,0.577773376590044,circle,CNN-LSTM,0.734584629535675,9,test
+0.8888888888888888,0.8,1.0,0.8,0.9,1.0,0.8888888888888888,0.0393635469425032,0.9606364530574968,4,1,0,4,0.9143969786390831,meander,1D-CNN,0.1455066204071045,9,test

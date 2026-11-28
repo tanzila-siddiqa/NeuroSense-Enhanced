@@ -1,0 +1,23 @@
+{
+    "model": "CNN-LSTM",
+    "split": "test",
+    "accuracy": 0.8888888888888888,
+    "sensitivity": 0.75,
+    "specificity": 1.0,
+    "precision": 1.0,
+    "f1": 0.8571428571428571,
+    "balanced_accuracy": 0.875,
+    "roc_auc": 1.0,
+    "brier_score": 0.08955882787881177,
+    "tn": 5,
+    "fp": 0,
+    "fn": 1,
+    "tp": 3,
+    "accuracy_ci_lower": 0.517503485082663,
+    "accuracy_ci_upper": 0.9971908632534008,
+    "sensitivity_ci_lower": 0.19412044968324346,
+    "sensitivity_ci_upper": 0.9936905367902902,
+    "specificity_ci_lower": 0.47817624989501856,
+    "specificity_ci_upper": 1.0,
+    "selected_model": "CNN-LSTM"
+}

@@ -1,0 +1,12 @@
+{
+    "task": "meander",
+    "architecture": "BiLSTM",
+    "sequence_length": 128,
+    "input_channels": 9,
+    "hidden_size": 32,
+    "dropout": 0.3,
+    "seed": 42,
+    "best_epoch": 7,
+    "best_validation_loss": 0.7047857046127319,
+    "checkpoint": "C:\\Users\\Tanzila\\Desktop\\App related docs\\NeuroSense project experiments\\NeuroSense-project\\ml\\models\\three_task_deep_comparison\\meander\\BiLSTM_best.pt"
+}

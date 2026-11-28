@@ -1,0 +1,4 @@
+task,data_origin,sample_count
+circle,synthetic_from_spiral,58
+meander,synthetic_from_spiral,58
+spiral,original,58

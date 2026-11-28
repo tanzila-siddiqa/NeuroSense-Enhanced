@@ -1,0 +1,8668 @@
+
+
+==================================================
+FILE: ml\train_drawing.py
+==================================================
+"""Leakage-safe drawing training for NeuroSense.
+
+Key properties:
+- Participant-aware train/validation/test split.
+- Augmentation is applied ONLY to training images.
+- ImageNet normalization matches NeuroSense inference.
+- Class-weighted loss handles the mild class imbalance.
+- Early stopping keeps the best validation model.
+- Saves drawing_<task>.pt, compatible with ml/app.py.
+
+Dataset:
+    datasets/drawing/<task>/<healthy|parkinson>/*
+
+Run from ml/:
+    python train_drawing.py --task spiral --epochs 25
+"""
+
+from pathlib import Path
+import argparse
+import json
+import random
+import re
+import copy
+
+import numpy as np
+from PIL import Image
+
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from torchvision import models, transforms
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    confusion_matrix,
+    roc_auc_score,
+)
+
+
+# ============================================================
+# SETTINGS
+# ============================================================
+
+SEED = 42
+IMAGE_SIZE = 224
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+BASE_DIR = Path(__file__).resolve().parent
+
+ORIGINAL_DIR = BASE_DIR / "datasets" / "drawing"
+AUGMENTED_DIR = BASE_DIR / "datasets" / "drawing" / "circle_augmented"
+
+MODEL_DIR = BASE_DIR / "models"
+MODEL_DIR.mkdir(parents=True, exist_ok=True)
+
+CLASSES = ["healthy", "parkinson"]
+CLASS_TO_ID = {
+    "healthy": 0,
+    "parkinson": 1,
+}
+
+
+# ============================================================
+# PARTICIPANT ID
+# ============================================================
+
+def get_participant_id(filename):
+    """
+    Extract participant ID from filenames.
+
+    Examples:
+        ...H1...  -> H1
+        ...H12... -> H12
+        ...P3...  -> P3
+
+    For augmented files such as:
+        something_P3_aug_1.jpg
+        something_P3_original.jpg
+
+    the original participant ID is still P3.
+    """
+
+    stem = Path(filename).stem
+
+    # Look for H<number> or P<number>
+    matches = re.findall(r"([HP]\d+)", stem, flags=re.IGNORECASE)
+
+    if matches:
+        return matches[-1].upper()
+
+    # Fallback: use final number
+    numbers = re.findall(r"\d+", stem)
+
+    if numbers:
+        return numbers[-1]
+
+    # Should rarely happen
+    return stem
+
+
+# ============================================================
+# GET ORIGINAL IMAGES
+# ============================================================
+
+def get_original_images(task):
+    records = []
+
+    for class_name in CLASSES:
+
+        folder = ORIGINAL_DIR / task / class_name
+
+        if not folder.exists():
+            raise RuntimeError(f"Folder not found: {folder}")
+
+        for path in folder.iterdir():
+
+            if path.suffix.lower() not in [".jpg", ".jpeg", ".png"]:
+                continue
+
+            participant = get_participant_id(path.name)
+
+            records.append({
+                "path": path,
+                "class_name": class_name,
+                "label": CLASS_TO_ID[class_name],
+                "participant": participant,
+                "is_augmented": False,
+            })
+
+    return records
+
+
+# ============================================================
+# PARTICIPANT-AWARE SPLIT
+# ============================================================
+
+def split_participants(records):
+
+    participants_by_class = {}
+
+    for record in records:
+
+        key = record["class_name"]
+
+        if key not in participants_by_class:
+            participants_by_class[key] = set()
+
+        participants_by_class[key].add(record["participant"])
+
+    train_participants = set()
+    val_participants = set()
+    test_participants = set()
+
+    for class_name in CLASSES:
+
+        participants = sorted(participants_by_class[class_name])
+
+        random.Random(SEED).shuffle(participants)
+
+        n = len(participants)
+
+        n_train = round(n * 0.70)
+        n_val = round(n * 0.15)
+
+        train_participants.update(
+            (class_name, p) for p in participants[:n_train]
+        )
+
+        val_participants.update(
+            (class_name, p)
+            for p in participants[n_train:n_train + n_val]
+        )
+
+        test_participants.update(
+            (class_name, p)
+            for p in participants[n_train + n_val:]
+        )
+
+    return (
+        train_participants,
+        val_participants,
+        test_participants,
+    )
+
+
+# ============================================================
+# BUILD DATASET
+# ============================================================
+
+def build_datasets(task):
+
+    original_records = get_original_images(task)
+
+    (
+        train_participants,
+        val_participants,
+        test_participants,
+    ) = split_participants(original_records)
+
+    train_records = []
+    val_records = []
+    test_records = []
+
+    # --------------------------------------------------------
+    # ORIGINAL IMAGES
+    # --------------------------------------------------------
+
+    for record in original_records:
+
+        key = (
+            record["class_name"],
+            record["participant"],
+        )
+
+        if key in train_participants:
+            train_records.append(record)
+
+        elif key in val_participants:
+            val_records.append(record)
+
+        elif key in test_participants:
+            test_records.append(record)
+
+    # --------------------------------------------------------
+    # AUGMENTED IMAGES
+    # ONLY FOR TRAINING PARTICIPANTS
+    # --------------------------------------------------------
+
+    if task == "circle" and AUGMENTED_DIR.exists():
+
+        train_keys = train_participants
+
+        for class_name in CLASSES:
+
+            folder = AUGMENTED_DIR / class_name
+
+            if not folder.exists():
+                continue
+
+            for path in folder.iterdir():
+
+                if path.suffix.lower() not in [
+                    ".jpg",
+                    ".jpeg",
+                    ".png",
+                ]:
+                    continue
+
+                participant = get_participant_id(path.name)
+
+                key = (
+                    class_name,
+                    participant,
+                )
+
+                if key in train_keys:
+
+                    # Avoid adding the original twice.
+                    # circle_augmented contains *_original files.
+                    # The original image is already in train_records.
+
+                    if "_original" in path.stem:
+                        continue
+
+                    train_records.append({
+                        "path": path,
+                        "class_name": class_name,
+                        "label": CLASS_TO_ID[class_name],
+                        "participant": participant,
+                        "is_augmented": True,
+                    })
+
+    return (
+        train_records,
+        val_records,
+        test_records,
+        train_participants,
+        val_participants,
+        test_participants,
+    )
+
+
+# ============================================================
+# DATASET CLASS
+# ============================================================
+
+class DrawingDataset(Dataset):
+
+    def __init__(self, records, transform=None):
+
+        self.records = records
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.records)
+
+    def __getitem__(self, index):
+
+        record = self.records[index]
+
+        image = Image.open(record["path"]).convert("RGB")
+
+        if self.transform:
+            image = self.transform(image)
+
+        label = record["label"]
+
+        return image, label
+
+
+# ============================================================
+# TRANSFORMS
+# ============================================================
+
+train_transform = transforms.Compose([
+    transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+
+    # Small additional augmentation.
+    # The physical dataset already contains augmentation,
+    # so we keep this conservative.
+    transforms.RandomRotation(5),
+
+    transforms.RandomAffine(
+        degrees=0,
+        translate=(0.03, 0.03),
+        scale=(0.97, 1.03),
+    ),
+
+    transforms.ToTensor(),
+
+    transforms.Normalize(
+        mean=[0.485, 0.456, 0.406],
+        std=[0.229, 0.224, 0.225],
+    ),
+])
+
+
+eval_transform = transforms.Compose([
+    transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+
+    transforms.ToTensor(),
+
+    transforms.Normalize(
+        mean=[0.485, 0.456, 0.406],
+        std=[0.229, 0.224, 0.225],
+    ),
+])
+
+
+# ============================================================
+# MODEL
+# ============================================================
+
+def create_model():
+
+    try:
+        weights = models.ResNet18_Weights.DEFAULT
+        model = models.resnet18(weights=weights)
+
+    except Exception:
+        print("Could not download pretrained weights.")
+        print("Using ResNet18 without pretrained weights.")
+
+        model = models.resnet18(weights=None)
+
+    # Replace final layer
+    model.fc = nn.Linear(
+        model.fc.in_features,
+        2
+    )
+
+    return model
+
+
+# ============================================================
+# EVALUATION
+# ============================================================
+
+def evaluate(model, loader, device):
+
+    model.eval()
+
+    y_true = []
+    y_pred = []
+    y_prob = []
+
+    total_loss = 0
+    criterion = nn.CrossEntropyLoss()
+
+    with torch.no_grad():
+
+        for images, labels in loader:
+
+            images = images.to(device)
+            labels = labels.to(device)
+
+            outputs = model(images)
+
+            loss = criterion(outputs, labels)
+
+            total_loss += loss.item() * images.size(0)
+
+            probabilities = torch.softmax(
+                outputs,
+                dim=1
+            )[:, 1]
+
+            predictions = torch.argmax(
+                outputs,
+                dim=1
+            )
+
+            y_true.extend(
+                labels.cpu().numpy()
+            )
+
+            y_pred.extend(
+                predictions.cpu().numpy()
+            )
+
+            y_prob.extend(
+                probabilities.cpu().numpy()
+            )
+
+    accuracy = accuracy_score(y_true, y_pred)
+
+    precision = precision_score(
+        y_true,
+        y_pred,
+        zero_division=0
+    )
+
+    recall = recall_score(
+        y_true,
+        y_pred,
+        zero_division=0
+    )
+
+    f1 = f1_score(
+        y_true,
+        y_pred,
+        zero_division=0
+    )
+
+    cm = confusion_matrix(
+        y_true,
+        y_pred,
+        labels=[0, 1]
+    )
+
+    try:
+        roc_auc = roc_auc_score(
+            y_true,
+            y_prob
+        )
+    except ValueError:
+        roc_auc = None
+
+    avg_loss = total_loss / len(y_true)
+
+    return {
+        "loss": avg_loss,
+        "accuracy": float(accuracy),
+        "precision": float(precision),
+        "recall": float(recall),
+        "f1": float(f1),
+        "confusion_matrix": cm.tolist(),
+        "roc_auc": (
+            float(roc_auc)
+            if roc_auc is not None
+            else None
+        ),
+        "n_test": len(y_true),
+    }
+
+
+# ============================================================
+# TRAIN
+# ============================================================
+
+def train(task, epochs):
+
+    print("=" * 60)
+    print(f"TRAINING DRAWING MODEL: {task.upper()}")
+    print("=" * 60)
+
+    (
+        train_records,
+        val_records,
+        test_records,
+        train_participants,
+        val_participants,
+        test_participants,
+    ) = build_datasets(task)
+
+    print("\nPARTICIPANT SPLIT")
+    print(
+        f"Train participants: {len(train_participants)}"
+    )
+    print(
+        f"Validation participants: {len(val_participants)}"
+    )
+    print(
+        f"Test participants: {len(test_participants)}"
+    )
+
+    print("\nIMAGE COUNTS")
+
+    print(
+        f"Train images: {len(train_records)}"
+    )
+    print(
+        f"Validation images: {len(val_records)}"
+    )
+    print(
+        f"Test images: {len(test_records)}"
+    )
+
+    augmented_count = sum(
+        1
+        for r in train_records
+        if r["is_augmented"]
+    )
+
+    print(
+        f"Augmented training images: {augmented_count}"
+    )
+
+    # --------------------------------------------------------
+    # DATASETS
+    # --------------------------------------------------------
+
+    train_dataset = DrawingDataset(
+        train_records,
+        train_transform
+    )
+
+    val_dataset = DrawingDataset(
+        val_records,
+        eval_transform
+    )
+
+    test_dataset = DrawingDataset(
+        test_records,
+        eval_transform
+    )
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=16,
+        shuffle=True,
+        num_workers=0,
+    )
+
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=16,
+        shuffle=False,
+        num_workers=0,
+    )
+
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=16,
+        shuffle=False,
+        num_workers=0,
+    )
+
+    # --------------------------------------------------------
+    # DEVICE
+    # --------------------------------------------------------
+
+    device = torch.device(
+        "cuda"
+        if torch.cuda.is_available()
+        else "cpu"
+    )
+
+    print(f"\nDevice: {device}")
+
+    # --------------------------------------------------------
+    # MODEL
+    # --------------------------------------------------------
+
+    model = create_model()
+
+    model = model.to(device)
+
+    # --------------------------------------------------------
+    # CLASS WEIGHTS
+    # --------------------------------------------------------
+
+    class_counts = np.bincount(
+        [
+            record["label"]
+            for record in train_records
+        ],
+        minlength=2
+    )
+
+    weights = len(train_records) / (
+        2 * class_counts
+    )
+
+    class_weights = torch.tensor(
+        weights,
+        dtype=torch.float32
+    ).to(device)
+
+    criterion = nn.CrossEntropyLoss(
+        weight=class_weights
+    )
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=1e-4,
+        weight_decay=1e-4
+    )
+
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode="min",
+        factor=0.5,
+        patience=2
+    )
+
+    # --------------------------------------------------------
+    # EARLY STOPPING
+    # --------------------------------------------------------
+
+    best_val_loss = float("inf")
+    best_state = None
+    patience = 6
+    patience_counter = 0
+
+    history = []
+
+    # --------------------------------------------------------
+    # TRAINING LOOP
+    # --------------------------------------------------------
+
+    for epoch in range(1, epochs + 1):
+
+        model.train()
+
+        running_loss = 0
+        correct = 0
+        total = 0
+
+        for images, labels in train_loader:
+
+            images = images.to(device)
+            labels = labels.to(device)
+
+            optimizer.zero_grad()
+
+            outputs = model(images)
+
+            loss = criterion(
+                outputs,
+                labels
+            )
+
+            loss.backward()
+
+            optimizer.step()
+
+            running_loss += (
+                loss.item() * images.size(0)
+            )
+
+            predictions = torch.argmax(
+                outputs,
+                dim=1
+            )
+
+            correct += (
+                predictions == labels
+            ).sum().item()
+
+            total += labels.size(0)
+
+        train_loss = running_loss / total
+        train_accuracy = correct / total
+
+        # Validation
+        val_metrics = evaluate(
+            model,
+            val_loader,
+            device
+        )
+
+        val_loss = val_metrics["loss"]
+        val_accuracy = val_metrics["accuracy"]
+
+        scheduler.step(val_loss)
+
+        print(
+            f"Epoch {epoch:02d} | "
+            f"train_loss {train_loss:.4f} | "
+            f"val_loss {val_loss:.4f} | "
+            f"train_acc {train_accuracy:.4f} | "
+            f"val_acc {val_accuracy:.4f}"
+        )
+
+        history.append({
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "train_accuracy": train_accuracy,
+            "val_loss": val_loss,
+            "val_accuracy": val_accuracy,
+        })
+
+        # Save best model
+        if val_loss < best_val_loss:
+
+            best_val_loss = val_loss
+
+            best_state = copy.deepcopy(
+                model.state_dict()
+            )
+
+            patience_counter = 0
+
+        else:
+
+            patience_counter += 1
+
+        if patience_counter >= patience:
+
+            print(
+                f"\nEarly stopping at epoch {epoch}."
+            )
+
+            break
+
+    # --------------------------------------------------------
+    # RESTORE BEST MODEL
+    # --------------------------------------------------------
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    # --------------------------------------------------------
+    # FINAL TEST
+    # --------------------------------------------------------
+
+    test_metrics = evaluate(
+        model,
+        test_loader,
+        device
+    )
+
+    print("\n")
+    print("=" * 60)
+    print("FINAL TEST METRICS")
+    print("=" * 60)
+
+    print(
+        json.dumps(
+            test_metrics,
+            indent=2
+        )
+    )
+
+    # --------------------------------------------------------
+    # SAVE MODEL
+    # --------------------------------------------------------
+
+    model_path = (
+        MODEL_DIR /
+        f"drawing_{task}.pt"
+    )
+
+    checkpoint = {
+        "state_dict": model.state_dict(),
+        "architecture": "resnet18",
+        "classes": CLASSES,
+        "task": task,
+        "image_size": IMAGE_SIZE,
+        "normalization": {
+            "mean": [
+                0.485,
+                0.456,
+                0.406
+            ],
+            "std": [
+                0.229,
+                0.224,
+                0.225
+            ],
+        },
+    }
+
+    torch.save(
+        checkpoint,
+        model_path
+    )
+
+    # --------------------------------------------------------
+    # SAVE METRICS
+    # --------------------------------------------------------
+
+    metrics = {
+        **test_metrics,
+        "task": task,
+        "train_images": len(train_records),
+        "val_images": len(val_records),
+        "test_images": len(test_records),
+        "train_participants": len(
+            train_participants
+        ),
+        "val_participants": len(
+            val_participants
+        ),
+        "test_participants": len(
+            test_participants
+        ),
+        "augmented_train_images": augmented_count,
+    }
+
+    metrics_path = (
+        MODEL_DIR /
+        f"drawing_{task}_metrics.json"
+    )
+
+    with open(
+        metrics_path,
+        "w",
+        encoding="utf-8"
+    ) as f:
+
+        json.dump(
+            metrics,
+            f,
+            indent=2
+        )
+
+    curves_path = (
+        MODEL_DIR /
+        f"drawing_{task}_curves.json"
+    )
+
+    with open(
+        curves_path,
+        "w",
+        encoding="utf-8"
+    ) as f:
+
+        json.dump(
+            history,
+            f,
+            indent=2
+        )
+
+    print(f"\nSaved: {model_path}")
+    print(f"Saved: {metrics_path}")
+    print(f"Saved: {curves_path}")
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+if __name__ == "__main__":
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--task",
+        choices=[
+            "spiral",
+            "circle",
+            "meander"
+        ],
+        required=True
+    )
+
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=30
+    )
+
+    args = parser.parse_args()
+
+    train(
+        args.task,
+        args.epochs
+    )
+
+
+==================================================
+FILE: ml\train_drawing_experiment.py
+==================================================
+
+"""
+Leakage-safe drawing architecture comparison for NeuroSense.
+
+Image architectures:
+- ResNet18
+- VGG16
+- VGG19
+- ResNet50
+- MobileNetV2
+- InceptionResNetV2
+- EfficientNetV2-S
+- ConvNeXt-Tiny
+
+Key properties:
+- Participant-aware train/validation/test split.
+- Identical deterministic participant splits across architectures.
+- Augmentation is applied ONLY to training images.
+- ImageNet normalization.
+- Class-weighted loss.
+- Early stopping based on validation loss.
+- Architecture-specific input image sizes.
+- Saves experiment results separately from production models.
+
+Run from the project root:
+
+python -m ml.train_drawing_experiment --task spiral --model resnet18 --epochs 30
+"""
+
+from pathlib import Path
+import argparse
+import json
+import random
+import re
+import copy
+
+import numpy as np
+from PIL import Image
+
+import torch
+import torch.nn as nn
+
+from torch.utils.data import Dataset, DataLoader
+from torchvision import models, transforms
+
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    confusion_matrix,
+    roc_auc_score,
+)
+
+
+# ============================================================
+# SETTINGS
+# ============================================================
+
+SEED = 42
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+
+BASE_DIR = Path(__file__).resolve().parent
+
+ORIGINAL_DIR = BASE_DIR / "datasets" / "drawing"
+
+AUGMENTED_DIR = (
+    BASE_DIR / "datasets" / "drawing" / "circle_augmented"
+)
+
+# Separate folder for architecture comparison experiments.
+# This does NOT overwrite production models or circle regularization results.
+MODEL_DIR = (
+    BASE_DIR / "experiments" / "image_model_comparison"
+)
+
+CLASSES = ["healthy", "parkinson"]
+
+CLASS_TO_ID = {
+    "healthy": 0,
+    "parkinson": 1,
+}
+
+BATCH_SIZE = 16
+
+LEARNING_RATE = 1e-4
+
+WEIGHT_DECAY = 1e-4
+
+PATIENCE = 6
+
+
+# ============================================================
+# PARTICIPANT ID
+# ============================================================
+
+def get_participant_id(filename):
+    """
+    Extract participant ID from filenames.
+
+    Examples:
+        ...H1...  -> H1
+        ...H12... -> H12
+        ...P3...  -> P3
+
+    Augmented files retain their original participant ID.
+    """
+
+    stem = Path(filename).stem
+
+    matches = re.findall(
+        r"([HP]\d+)",
+        stem,
+        flags=re.IGNORECASE
+    )
+
+    if matches:
+        return matches[-1].upper()
+
+    numbers = re.findall(r"\d+", stem)
+
+    if numbers:
+        return numbers[-1]
+
+    return stem
+
+
+# ============================================================
+# GET ORIGINAL IMAGES
+# ============================================================
+
+def get_original_images(task):
+
+    records = []
+
+    for class_name in CLASSES:
+
+        folder = ORIGINAL_DIR / task / class_name
+
+        if not folder.exists():
+            raise RuntimeError(
+                f"Dataset folder not found: {folder}"
+            )
+
+        for path in folder.iterdir():
+
+            if path.suffix.lower() not in [
+                ".jpg",
+                ".jpeg",
+                ".png",
+            ]:
+                continue
+
+            participant = get_participant_id(path.name)
+
+            records.append({
+                "path": path,
+                "class_name": class_name,
+                "label": CLASS_TO_ID[class_name],
+                "participant": participant,
+                "is_augmented": False,
+            })
+
+    if not records:
+        raise RuntimeError(
+            f"No images found for task: {task}"
+        )
+
+    for class_name in CLASSES:
+
+        if not any(
+            r["class_name"] == class_name
+            for r in records
+        ):
+            raise RuntimeError(
+                f"No images found for class '{class_name}' "
+                f"in task '{task}'."
+            )
+
+    return records
+
+
+# ============================================================
+# PARTICIPANT-AWARE SPLIT
+# ============================================================
+
+def split_participants(records):
+
+    participants_by_class = {}
+
+    for record in records:
+
+        class_name = record["class_name"]
+
+        if class_name not in participants_by_class:
+            participants_by_class[class_name] = set()
+
+        participants_by_class[class_name].add(
+            record["participant"]
+        )
+
+    train_participants = set()
+    val_participants = set()
+    test_participants = set()
+
+    for class_name in CLASSES:
+
+        participants = sorted(
+            participants_by_class[class_name]
+        )
+
+        random.Random(SEED).shuffle(participants)
+
+        n = len(participants)
+
+        n_train = round(n * 0.70)
+        n_val = round(n * 0.15)
+
+        train_participants.update(
+            (class_name, p)
+            for p in participants[:n_train]
+        )
+
+        val_participants.update(
+            (class_name, p)
+            for p in participants[
+                n_train:n_train + n_val
+            ]
+        )
+
+        test_participants.update(
+            (class_name, p)
+            for p in participants[
+                n_train + n_val:
+            ]
+        )
+
+    return (
+        train_participants,
+        val_participants,
+        test_participants,
+    )
+
+
+# ============================================================
+# BUILD DATASETS
+# ============================================================
+
+def build_datasets(task):
+
+    original_records = get_original_images(task)
+
+    (
+        train_participants,
+        val_participants,
+        test_participants,
+    ) = split_participants(original_records)
+
+    train_records = []
+    val_records = []
+    test_records = []
+
+    # --------------------------------------------------------
+    # ORIGINAL IMAGES
+    # --------------------------------------------------------
+
+    for record in original_records:
+
+        key = (
+            record["class_name"],
+            record["participant"],
+        )
+
+        if key in train_participants:
+            train_records.append(record)
+
+        elif key in val_participants:
+            val_records.append(record)
+
+        elif key in test_participants:
+            test_records.append(record)
+
+    # --------------------------------------------------------
+    # AUGMENTED IMAGES
+    # ONLY FOR TRAINING PARTICIPANTS
+    # --------------------------------------------------------
+
+    if task == "circle" and AUGMENTED_DIR.exists():
+
+        for class_name in CLASSES:
+
+            folder = AUGMENTED_DIR / class_name
+
+            if not folder.exists():
+                continue
+
+            for path in folder.iterdir():
+
+                if path.suffix.lower() not in [
+                    ".jpg",
+                    ".jpeg",
+                    ".png",
+                ]:
+                    continue
+
+                participant = get_participant_id(
+                    path.name
+                )
+
+                key = (
+                    class_name,
+                    participant,
+                )
+
+                if key not in train_participants:
+                    continue
+
+                # Original images are already included.
+                if "_original" in path.stem.lower():
+                    continue
+
+                train_records.append({
+                    "path": path,
+                    "class_name": class_name,
+                    "label": CLASS_TO_ID[class_name],
+                    "participant": participant,
+                    "is_augmented": True,
+                })
+
+    if not train_records or not val_records or not test_records:
+        raise RuntimeError(
+            "One of the dataset splits is empty. "
+            "Check the participant IDs and dataset folders."
+        )
+
+    return (
+        train_records,
+        val_records,
+        test_records,
+        train_participants,
+        val_participants,
+        test_participants,
+    )
+
+
+# ============================================================
+# DATASET CLASS
+# ============================================================
+
+class DrawingDataset(Dataset):
+
+    def __init__(self, records, transform=None):
+
+        self.records = records
+        self.transform = transform
+
+    def __len__(self):
+
+        return len(self.records)
+
+    def __getitem__(self, index):
+
+        record = self.records[index]
+
+        with Image.open(record["path"]) as image:
+            image = image.convert("RGB")
+
+        if self.transform:
+            image = self.transform(image)
+
+        label = record["label"]
+
+        return image, label
+
+
+# ============================================================
+# MODEL INPUT SIZE
+# ============================================================
+
+def get_image_size(model_name):
+    return 224
+
+
+# ============================================================
+# TRANSFORMS
+# ============================================================
+
+def create_transforms(image_size):
+
+    train_transform = transforms.Compose([
+
+        transforms.Resize(
+            (image_size, image_size)
+        ),
+
+        transforms.RandomRotation(5),
+
+        transforms.RandomAffine(
+            degrees=0,
+            translate=(0.03, 0.03),
+            scale=(0.97, 1.03),
+        ),
+
+        transforms.ToTensor(),
+
+        transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225],
+        ),
+    ])
+
+    eval_transform = transforms.Compose([
+
+        transforms.Resize(
+            (image_size, image_size)
+        ),
+
+        transforms.ToTensor(),
+
+        transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225],
+        ),
+    ])
+
+    return train_transform, eval_transform
+
+
+# ============================================================
+# MODEL CREATION
+# ============================================================
+
+def create_model(model_name):
+
+    model_name = model_name.lower()
+
+    print(
+        f"\nLoading pretrained architecture: {model_name}"
+    )
+
+    # --------------------------------------------------------
+    # 1. RESNET18
+    # --------------------------------------------------------
+
+    if model_name == "resnet18":
+
+        model = models.resnet18(
+            weights=models.ResNet18_Weights.DEFAULT
+        )
+
+        model.fc = nn.Linear(
+            model.fc.in_features,
+            2
+        )
+
+    # --------------------------------------------------------
+    # 2. VGG16
+    # --------------------------------------------------------
+
+    elif model_name == "vgg16":
+
+        model = models.vgg16(
+            weights=models.VGG16_Weights.DEFAULT
+        )
+
+        model.classifier[6] = nn.Linear(
+            model.classifier[6].in_features,
+            2
+        )
+
+    # --------------------------------------------------------
+    # 3. VGG19
+    # --------------------------------------------------------
+
+    elif model_name == "vgg19":
+
+        model = models.vgg19(
+            weights=models.VGG19_Weights.DEFAULT
+        )
+
+        model.classifier[6] = nn.Linear(
+            model.classifier[6].in_features,
+            2
+        )
+
+    # --------------------------------------------------------
+    # 4. RESNET50
+    # --------------------------------------------------------
+
+    elif model_name == "resnet50":
+
+        model = models.resnet50(
+            weights=models.ResNet50_Weights.DEFAULT
+        )
+
+        model.fc = nn.Linear(
+            model.fc.in_features,
+            2
+        )
+
+    # --------------------------------------------------------
+    # 5. MOBILENETV2
+    # --------------------------------------------------------
+
+    elif model_name == "mobilenet_v2":
+
+        model = models.mobilenet_v2(
+            weights=models.MobileNet_V2_Weights.DEFAULT
+        )
+
+        model.classifier[1] = nn.Linear(
+            model.classifier[1].in_features,
+            2
+        )
+
+    # --------------------------------------------------------
+    # 6. INCEPTIONRESNETV2
+    # --------------------------------------------------------
+
+    elif model_name == "inception_resnet_v2":
+
+        import timm
+
+        model = timm.create_model(
+            "inception_resnet_v2",
+            pretrained=True,
+            num_classes=2,
+        )
+
+    # --------------------------------------------------------
+    # 7. EFFICIENTNETV2-S
+    # --------------------------------------------------------
+
+    elif model_name == "efficientnet_v2_s":
+
+        model = models.efficientnet_v2_s(
+            weights=models.EfficientNet_V2_S_Weights.DEFAULT
+        )
+
+        model.classifier[1] = nn.Linear(
+            model.classifier[1].in_features,
+            2
+        )
+
+    # --------------------------------------------------------
+    # 8. CONVNEXT-TINY
+    # --------------------------------------------------------
+
+    elif model_name == "convnext_tiny":
+
+        model = models.convnext_tiny(
+            weights=models.ConvNeXt_Tiny_Weights.DEFAULT
+        )
+
+        model.classifier[2] = nn.Linear(
+            model.classifier[2].in_features,
+            2
+        )
+
+    else:
+
+        raise ValueError(
+            f"Unsupported architecture: {model_name}"
+        )
+
+    return model
+
+
+# ============================================================
+# EVALUATION
+# ============================================================
+
+def evaluate(model, loader, device):
+
+    model.eval()
+
+    y_true = []
+    y_pred = []
+    y_prob = []
+
+    total_loss = 0
+
+    criterion = nn.CrossEntropyLoss()
+
+    with torch.no_grad():
+
+        for images, labels in loader:
+
+            images = images.to(device)
+            labels = labels.to(device)
+
+            outputs = model(images)
+
+            loss = criterion(
+                outputs,
+                labels
+            )
+
+            total_loss += (
+                loss.item() * images.size(0)
+            )
+
+            probabilities = torch.softmax(
+                outputs,
+                dim=1
+            )[:, 1]
+
+            predictions = torch.argmax(
+                outputs,
+                dim=1
+            )
+
+            y_true.extend(
+                labels.cpu().numpy()
+            )
+
+            y_pred.extend(
+                predictions.cpu().numpy()
+            )
+
+            y_prob.extend(
+                probabilities.cpu().numpy()
+            )
+
+    accuracy = accuracy_score(
+        y_true,
+        y_pred
+    )
+
+    precision = precision_score(
+        y_true,
+        y_pred,
+        zero_division=0
+    )
+
+    recall = recall_score(
+        y_true,
+        y_pred,
+        zero_division=0
+    )
+
+    f1 = f1_score(
+        y_true,
+        y_pred,
+        zero_division=0
+    )
+
+    cm = confusion_matrix(
+        y_true,
+        y_pred,
+        labels=[0, 1]
+    )
+
+    try:
+
+        roc_auc = roc_auc_score(
+            y_true,
+            y_prob
+        )
+
+    except ValueError:
+
+        roc_auc = None
+
+    avg_loss = total_loss / len(y_true)
+
+    return {
+        "loss": float(avg_loss),
+        "accuracy": float(accuracy),
+        "precision": float(precision),
+        "recall": float(recall),
+        "f1": float(f1),
+        "confusion_matrix": cm.tolist(),
+        "roc_auc": (
+            float(roc_auc)
+            if roc_auc is not None
+            else None
+        ),
+        "n_test": len(y_true),
+    }
+
+
+# ============================================================
+# TRAIN
+# ============================================================
+
+def train(task, model_name, epochs):
+
+    MODEL_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    print("\n" + "=" * 60)
+    print(f"DRAWING TASK: {task.upper()}")
+    print(f"ARCHITECTURE: {model_name.upper()}")
+    print("=" * 60)
+
+    image_size = get_image_size(model_name)
+
+    print(
+        f"Input image size: {image_size} x {image_size}"
+    )
+
+    # --------------------------------------------------------
+    # BUILD DATASETS
+    # --------------------------------------------------------
+
+    (
+        train_records,
+        val_records,
+        test_records,
+        train_participants,
+        val_participants,
+        test_participants,
+    ) = build_datasets(task)
+
+    print("\nPARTICIPANT SPLIT")
+
+    print(
+        f"Train participants: {len(train_participants)}"
+    )
+
+    print(
+        f"Validation participants: {len(val_participants)}"
+    )
+
+    print(
+        f"Test participants: {len(test_participants)}"
+    )
+
+    print("\nIMAGE COUNTS")
+
+    print(
+        f"Train images: {len(train_records)}"
+    )
+
+    print(
+        f"Validation images: {len(val_records)}"
+    )
+
+    print(
+        f"Test images: {len(test_records)}"
+    )
+
+    augmented_count = sum(
+        1
+        for record in train_records
+        if record["is_augmented"]
+    )
+
+    print(
+        f"Augmented training images: {augmented_count}"
+    )
+
+    # --------------------------------------------------------
+    # TRANSFORMS
+    # --------------------------------------------------------
+
+    train_transform, eval_transform = create_transforms(
+        image_size
+    )
+
+    # --------------------------------------------------------
+    # DATASETS
+    # --------------------------------------------------------
+
+    train_dataset = DrawingDataset(
+        train_records,
+        train_transform
+    )
+
+    val_dataset = DrawingDataset(
+        val_records,
+        eval_transform
+    )
+
+    test_dataset = DrawingDataset(
+        test_records,
+        eval_transform
+    )
+
+    # --------------------------------------------------------
+    # DATA LOADERS
+    # --------------------------------------------------------
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+        num_workers=0,
+    )
+
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=0,
+    )
+
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=0,
+    )
+
+    # --------------------------------------------------------
+    # DEVICE
+    # --------------------------------------------------------
+
+    device = torch.device(
+        "cuda"
+        if torch.cuda.is_available()
+        else "cpu"
+    )
+
+    print(f"\nDevice: {device}")
+
+    # --------------------------------------------------------
+    # MODEL
+    # --------------------------------------------------------
+
+    try:
+
+        model = create_model(model_name)
+
+    except Exception as error:
+
+        raise RuntimeError(
+            f"Could not load {model_name} with pretrained weights. "
+            "Check internet access and available memory, then retry. "
+            "The experiment was stopped to avoid an unfair "
+            "comparison using random initialization."
+        ) from error
+
+    model = model.to(device)
+
+    # --------------------------------------------------------
+    # CLASS WEIGHTS
+    # --------------------------------------------------------
+
+    class_counts = np.bincount(
+        [
+            record["label"]
+            for record in train_records
+        ],
+        minlength=2
+    )
+
+    if np.any(class_counts == 0):
+
+        raise RuntimeError(
+            "A class has no training images. "
+            "Cannot calculate class weights."
+        )
+
+    weights = len(train_records) / (
+        2 * class_counts
+    )
+
+    class_weights = torch.tensor(
+        weights,
+        dtype=torch.float32
+    ).to(device)
+
+    criterion = nn.CrossEntropyLoss(
+        weight=class_weights
+    )
+
+    # --------------------------------------------------------
+    # OPTIMIZER
+    # --------------------------------------------------------
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=LEARNING_RATE,
+        weight_decay=WEIGHT_DECAY
+    )
+
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode="min",
+        factor=0.5,
+        patience=2
+    )
+
+    # --------------------------------------------------------
+    # EARLY STOPPING
+    # --------------------------------------------------------
+
+    best_val_loss = float("inf")
+
+    best_state = None
+
+    patience_counter = 0
+
+    history = []
+
+    # --------------------------------------------------------
+    # TRAINING LOOP
+    # --------------------------------------------------------
+
+    for epoch in range(1, epochs + 1):
+
+        model.train()
+
+        running_loss = 0
+
+        correct = 0
+
+        total = 0
+
+        for images, labels in train_loader:
+
+            images = images.to(device)
+            labels = labels.to(device)
+
+            optimizer.zero_grad()
+
+            outputs = model(images)
+
+            loss = criterion(
+                outputs,
+                labels
+            )
+
+            loss.backward()
+
+            optimizer.step()
+
+            running_loss += (
+                loss.item() * images.size(0)
+            )
+
+            predictions = torch.argmax(
+                outputs,
+                dim=1
+            )
+
+            correct += (
+                predictions == labels
+            ).sum().item()
+
+            total += labels.size(0)
+
+        train_loss = running_loss / total
+
+        train_accuracy = correct / total
+
+        # ----------------------------------------------------
+        # VALIDATION
+        # ----------------------------------------------------
+
+        val_metrics = evaluate(
+            model,
+            val_loader,
+            device
+        )
+
+        val_loss = val_metrics["loss"]
+
+        val_accuracy = val_metrics["accuracy"]
+
+        scheduler.step(val_loss)
+
+        print(
+            f"Epoch {epoch:02d} | "
+            f"train_loss {train_loss:.4f} | "
+            f"val_loss {val_loss:.4f} | "
+            f"train_acc {train_accuracy:.4f} | "
+            f"val_acc {val_accuracy:.4f}"
+        )
+
+        history.append({
+            "epoch": epoch,
+            "train_loss": float(train_loss),
+            "train_accuracy": float(train_accuracy),
+            "val_loss": float(val_loss),
+            "val_accuracy": float(val_accuracy),
+        })
+
+        # ----------------------------------------------------
+        # SAVE BEST VALIDATION MODEL IN MEMORY
+        # ----------------------------------------------------
+
+        if val_loss < best_val_loss:
+
+            best_val_loss = val_loss
+
+            best_state = copy.deepcopy(
+                model.state_dict()
+            )
+
+            patience_counter = 0
+
+        else:
+
+            patience_counter += 1
+
+        if patience_counter >= PATIENCE:
+
+            print(
+                f"\nEarly stopping at epoch {epoch}."
+            )
+
+            break
+
+    # --------------------------------------------------------
+    # RESTORE BEST MODEL
+    # --------------------------------------------------------
+
+    if best_state is None:
+
+        raise RuntimeError(
+            "Training did not produce a valid best model."
+        )
+
+    model.load_state_dict(best_state)
+
+    # --------------------------------------------------------
+    # FINAL TEST
+    # --------------------------------------------------------
+
+    test_metrics = evaluate(
+        model,
+        test_loader,
+        device
+    )
+
+    print("\n")
+    print("=" * 60)
+    print("FINAL TEST METRICS")
+    print("=" * 60)
+
+    print(
+        json.dumps(
+            test_metrics,
+            indent=2
+        )
+    )
+
+    # --------------------------------------------------------
+    # SAVE MODEL
+    # --------------------------------------------------------
+
+    model_path = (
+        MODEL_DIR
+        / f"drawing_{task}_{model_name}.pt"
+    )
+
+    checkpoint = {
+        "state_dict": model.state_dict(),
+        "architecture": model_name,
+        "classes": CLASSES,
+        "task": task,
+        "image_size": image_size,
+        "seed": SEED,
+        "normalization": {
+            "mean": [
+                0.485,
+                0.456,
+                0.406
+            ],
+            "std": [
+                0.229,
+                0.224,
+                0.225
+            ],
+        },
+    }
+
+    torch.save(
+        checkpoint,
+        model_path
+    )
+
+    # --------------------------------------------------------
+    # SAVE METRICS
+    # --------------------------------------------------------
+
+    metrics = {
+        **test_metrics,
+        "task": task,
+        "architecture": model_name,
+        "image_size": image_size,
+        "seed": SEED,
+        "epochs_completed": len(history),
+        "train_images": len(train_records),
+        "val_images": len(val_records),
+        "test_images": len(test_records),
+        "train_participants": len(train_participants),
+        "val_participants": len(val_participants),
+        "test_participants": len(test_participants),
+        "augmented_train_images": augmented_count,
+    }
+
+    metrics_path = (
+        MODEL_DIR
+        / f"drawing_{task}_{model_name}_metrics.json"
+    )
+
+    with open(
+        metrics_path,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            metrics,
+            file,
+            indent=2
+        )
+
+    # --------------------------------------------------------
+    # SAVE TRAINING CURVES
+    # --------------------------------------------------------
+
+    curves_path = (
+        MODEL_DIR
+        / f"drawing_{task}_{model_name}_curves.json"
+    )
+
+    with open(
+        curves_path,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            history,
+            file,
+            indent=2
+        )
+
+    print("\n" + "=" * 60)
+    print("EXPERIMENT SAVED")
+    print("=" * 60)
+
+    print(f"Model: {model_path}")
+    print(f"Metrics: {metrics_path}")
+    print(f"Curves: {curves_path}")
+
+    print("\nExperiment completed successfully.")
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+if __name__ == "__main__":
+
+    parser = argparse.ArgumentParser(
+        description="NeuroSense drawing architecture comparison"
+    )
+
+    parser.add_argument(
+        "--task",
+        choices=[
+            "spiral",
+            "circle",
+            "meander"
+        ],
+        required=True
+    )
+
+    parser.add_argument(
+        "--model",
+        choices=[
+            "resnet18",
+            "vgg16",
+            "vgg19",
+            "resnet50",
+            "mobilenet_v2",
+            "inception_resnet_v2",
+            "efficientnet_v2_s",
+            "convnext_tiny"
+        ],
+        required=True
+    )
+
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=30
+    )
+
+    args = parser.parse_args()
+
+    train(
+        args.task,
+        args.model,
+        args.epochs
+    )
+
+
+==================================================
+FILE: ml\rank_drawing_models.py
+==================================================
+
+import argparse
+import csv
+import json
+from pathlib import Path
+
+
+BASE_DIR = Path(__file__).resolve().parent
+
+EXPERIMENT_DIR = (
+    BASE_DIR / "experiments" / "image_model_comparison"
+)
+
+WEIGHTS = {
+    "f1": 0.30,
+    "roc_auc": 0.25,
+    "recall": 0.20,
+    "precision": 0.15,
+    "accuracy": 0.10,
+}
+
+
+def calculate_score(metrics):
+    return sum(
+        metrics[name] * weight
+        for name, weight in WEIGHTS.items()
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Automatically rank drawing models."
+    )
+
+    parser.add_argument(
+        "--task",
+        choices=["spiral", "circle", "meander"],
+        default="spiral"
+    )
+
+    args = parser.parse_args()
+    task = args.task
+
+    metric_files = sorted(
+        EXPERIMENT_DIR.glob(
+            f"drawing_{task}_*_metrics.json"
+        )
+    )
+
+    if not metric_files:
+        raise FileNotFoundError(
+            f"No metrics files found for {task}."
+        )
+
+    results = []
+
+    for file_path in metric_files:
+        with open(file_path, "r", encoding="utf-8") as file:
+            metrics = json.load(file)
+
+        required = list(WEIGHTS.keys())
+
+        if not all(key in metrics for key in required):
+            print(f"Skipping incomplete file: {file_path.name}")
+            continue
+
+        if metrics.get("task") != task:
+            print(f"Skipping mismatched task: {file_path.name}")
+            continue
+
+        values = {
+            key: float(metrics[key])
+            for key in required
+        }
+
+        if any(
+            not 0.0 <= value <= 1.0
+            for value in values.values()
+        ):
+            print(f"Skipping invalid metrics: {file_path.name}")
+            continue
+
+        result = {
+            "architecture": metrics.get(
+                "architecture",
+                file_path.stem.replace(
+                    f"drawing_{task}_", ""
+                ).replace("_metrics", "")
+            ),
+            "weighted_score": calculate_score(values),
+            "accuracy": values["accuracy"],
+            "precision": values["precision"],
+            "recall": values["recall"],
+            "f1": values["f1"],
+            "roc_auc": values["roc_auc"],
+            "loss": metrics.get("loss"),
+            "n_test": metrics.get("n_test"),
+            "epochs_completed": metrics.get("epochs_completed"),
+            "image_size": metrics.get("image_size"),
+            "seed": metrics.get("seed"),
+        }
+
+        results.append(result)
+
+    if not results:
+        raise ValueError("No valid model results available.")
+
+    results.sort(
+        key=lambda item: item["weighted_score"],
+        reverse=True
+    )
+
+    for rank, result in enumerate(results, start=1):
+        result["rank"] = rank
+
+    csv_path = (
+        EXPERIMENT_DIR
+        / f"drawing_{task}_model_ranking.csv"
+    )
+
+    json_path = (
+        EXPERIMENT_DIR
+        / f"drawing_{task}_model_ranking.json"
+    )
+
+    fieldnames = [
+        "rank",
+        "architecture",
+        "weighted_score",
+        "accuracy",
+        "precision",
+        "recall",
+        "f1",
+        "roc_auc",
+        "loss",
+        "n_test",
+        "epochs_completed",
+        "image_size",
+        "seed",
+    ]
+
+    with open(csv_path, "w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(
+            file,
+            fieldnames=fieldnames
+        )
+        writer.writeheader()
+        writer.writerows(results)
+
+    report = {
+        "task": task,
+        "weights": WEIGHTS,
+        "number_of_models": len(results),
+        "selection_metric": "weighted_score",
+        "note": (
+            "Exploratory ranking based on the saved test metrics. "
+            "Use validation-based selection and an untouched test "
+            "set for final unbiased evaluation."
+        ),
+        "ranking": results,
+        "best_candidate": results[0]["architecture"],
+    }
+
+    with open(json_path, "w", encoding="utf-8") as file:
+        json.dump(report, file, indent=4)
+
+    print("\n" + "=" * 65)
+    print(f" {task.upper()} MODEL RANKING")
+    print("=" * 65)
+
+    print(
+        f"{'Rank':<7}"
+        f"{'Architecture':<27}"
+        f"{'Score':>12}"
+    )
+
+    print("-" * 65)
+
+    for result in results:
+        print(
+            f"{result['rank']:<7}"
+            f"{result['architecture']:<27}"
+            f"{result['weighted_score'] * 100:>10.2f}%"
+        )
+
+    print("-" * 65)
+    print(
+        f"\nBest candidate: {results[0]['architecture']}"
+    )
+
+    print(f"\nCSV report: {csv_path}")
+    print(f"JSON report: {json_path}")
+
+    print("\nRanking completed successfully.")
+
+
+if __name__ == "__main__":
+    main()
+
+
+==================================================
+FILE: ml\evaluate_drawing_models.py
+==================================================
+
+import argparse
+import csv
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import matplotlib.pyplot as plt
+
+from torch.utils.data import DataLoader
+
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    confusion_matrix,
+    roc_auc_score,
+    balanced_accuracy_score,
+    brier_score_loss,
+)
+
+from sklearn.calibration import calibration_curve
+
+from ml import train_drawing_experiment as trainer
+
+
+# ============================================================
+# PATHS AND SETTINGS
+# ============================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+
+EXPERIMENT_DIR = (
+    BASE_DIR / "experiments" / "image_model_comparison"
+)
+
+REPORT_DIR = (
+    BASE_DIR / "reports" / "image_model_evaluation"
+)
+
+MODELS = [
+    "resnet18",
+    "vgg16",
+    "vgg19",
+    "resnet50",
+    "mobilenet_v2",
+    "inception_resnet_v2",
+    "efficientnet_v2_s",
+    "convnext_tiny",
+]
+
+BATCH_SIZE = 16
+BOOTSTRAP_ITERATIONS = 2000
+SEED = 42
+
+# Comprehensive scoring weights
+WEIGHTS = {
+    "sensitivity": 0.20,
+    "specificity": 0.20,
+    "balanced_accuracy": 0.15,
+    "roc_auc": 0.15,
+    "f1": 0.10,
+    "brier_score": 0.10,
+    "accuracy": 0.05,
+    "precision": 0.05,
+}
+
+
+# ============================================================
+# CREATE MODEL ARCHITECTURES
+# ============================================================
+
+def create_model(model_name):
+
+    from torchvision import models
+
+    if model_name == "resnet18":
+
+        model = models.resnet18(weights=None)
+        model.fc = nn.Linear(model.fc.in_features, 2)
+
+    elif model_name == "resnet50":
+
+        model = models.resnet50(weights=None)
+        model.fc = nn.Linear(model.fc.in_features, 2)
+
+    elif model_name == "vgg16":
+
+        model = models.vgg16(weights=None)
+        model.classifier[6] = nn.Linear(
+            model.classifier[6].in_features, 2
+        )
+
+    elif model_name == "vgg19":
+
+        model = models.vgg19(weights=None)
+        model.classifier[6] = nn.Linear(
+            model.classifier[6].in_features, 2
+        )
+
+    elif model_name == "mobilenet_v2":
+
+        model = models.mobilenet_v2(weights=None)
+        model.classifier[1] = nn.Linear(
+            model.classifier[1].in_features, 2
+        )
+
+    elif model_name == "efficientnet_v2_s":
+
+        model = models.efficientnet_v2_s(weights=None)
+        model.classifier[1] = nn.Linear(
+            model.classifier[1].in_features, 2
+        )
+
+    elif model_name == "convnext_tiny":
+
+        model = models.convnext_tiny(weights=None)
+        model.classifier[2] = nn.Linear(
+            model.classifier[2].in_features, 2
+        )
+
+    elif model_name == "inception_resnet_v2":
+
+        import timm
+
+        model = timm.create_model(
+            "inception_resnet_v2",
+            pretrained=False,
+            num_classes=2,
+        )
+
+    else:
+        raise ValueError(
+            f"Unsupported model: {model_name}"
+        )
+
+    return model
+
+
+# ============================================================
+# LOAD EXISTING TRAINED CHECKPOINT
+# ============================================================
+
+def load_model(task, model_name, device):
+
+    model_path = (
+        EXPERIMENT_DIR
+        / f"drawing_{task}_{model_name}.pt"
+    )
+
+    if not model_path.exists():
+
+        raise FileNotFoundError(
+            f"Checkpoint not found: {model_path}"
+        )
+
+    checkpoint = torch.load(
+        model_path,
+        map_location=device,
+        weights_only=True,
+    )
+
+    model = create_model(model_name)
+
+    model.load_state_dict(
+        checkpoint["state_dict"]
+    )
+
+    model = model.to(device)
+    model.eval()
+
+    return model, checkpoint
+
+
+# ============================================================
+# GENERATE PREDICTIONS
+# ============================================================
+
+def get_predictions(model, loader, device):
+
+    y_true = []
+    y_pred = []
+    y_prob = []
+
+    with torch.no_grad():
+
+        for images, labels in loader:
+
+            images = images.to(device)
+
+            outputs = model(images)
+
+            probabilities = torch.softmax(
+                outputs, dim=1
+            )[:, 1]
+
+            predictions = torch.argmax(
+                outputs, dim=1
+            )
+
+            y_true.extend(
+                labels.cpu().numpy().tolist()
+            )
+
+            y_pred.extend(
+                predictions.cpu().numpy().tolist()
+            )
+
+            y_prob.extend(
+                probabilities.cpu().numpy().tolist()
+            )
+
+    return (
+        np.asarray(y_true, dtype=int),
+        np.asarray(y_pred, dtype=int),
+        np.asarray(y_prob, dtype=float),
+    )
+
+
+# ============================================================
+# PARTICIPANT-LEVEL BOOTSTRAP CONFIDENCE INTERVALS
+# ============================================================
+
+def participant_bootstrap_ci(
+    y_true,
+    y_pred,
+    records,
+    iterations=BOOTSTRAP_ITERATIONS,
+):
+
+    groups = {}
+
+    for index, record in enumerate(records):
+
+        key = (
+            record["label"],
+            record["participant"],
+        )
+
+        groups.setdefault(key, []).append(index)
+
+    healthy_participants = [
+        indices
+        for (label, participant), indices in groups.items()
+        if label == 0
+    ]
+
+    pd_participants = [
+        indices
+        for (label, participant), indices in groups.items()
+        if label == 1
+    ]
+
+    if not healthy_participants or not pd_participants:
+        return {}
+
+    rng = np.random.default_rng(SEED)
+
+    results = {
+        "accuracy": [],
+        "sensitivity": [],
+        "specificity": [],
+    }
+
+    for _ in range(iterations):
+
+        sampled_healthy = rng.integers(
+            0,
+            len(healthy_participants),
+            size=len(healthy_participants),
+        )
+
+        sampled_pd = rng.integers(
+            0,
+            len(pd_participants),
+            size=len(pd_participants),
+        )
+
+        sampled_indices = []
+
+        for index in sampled_healthy:
+
+            sampled_indices.extend(
+                healthy_participants[index]
+            )
+
+        for index in sampled_pd:
+
+            sampled_indices.extend(
+                pd_participants[index]
+            )
+
+        true_sample = y_true[sampled_indices]
+        pred_sample = y_pred[sampled_indices]
+
+        cm = confusion_matrix(
+            true_sample,
+            pred_sample,
+            labels=[0, 1],
+        )
+
+        tn, fp, fn, tp = cm.ravel()
+
+        results["accuracy"].append(
+            accuracy_score(
+                true_sample,
+                pred_sample,
+            )
+        )
+
+        results["sensitivity"].append(
+            tp / (tp + fn)
+            if (tp + fn)
+            else np.nan
+        )
+
+        results["specificity"].append(
+            tn / (tn + fp)
+            if (tn + fp)
+            else np.nan
+        )
+
+    intervals = {}
+
+    for name, values in results.items():
+
+        values = np.asarray(
+            values,
+            dtype=float,
+        )
+
+        values = values[
+            np.isfinite(values)
+        ]
+
+        if len(values):
+
+            intervals[name] = {
+                "lower_95": float(
+                    np.percentile(values, 2.5)
+                ),
+
+                "upper_95": float(
+                    np.percentile(values, 97.5)
+                ),
+            }
+
+    return intervals
+
+
+# ============================================================
+# CALCULATE EVALUATION METRICS
+# ============================================================
+
+def calculate_metrics(
+    y_true,
+    y_pred,
+    y_prob,
+    records,
+):
+
+    cm = confusion_matrix(
+        y_true,
+        y_pred,
+        labels=[0, 1],
+    )
+
+    tn, fp, fn, tp = cm.ravel()
+
+    sensitivity = (
+        tp / (tp + fn)
+        if (tp + fn)
+        else 0.0
+    )
+
+    specificity = (
+        tn / (tn + fp)
+        if (tn + fp)
+        else 0.0
+    )
+
+    try:
+
+        roc_auc = roc_auc_score(
+            y_true,
+            y_prob,
+        )
+
+    except ValueError:
+
+        roc_auc = None
+
+    metrics = {
+
+        "accuracy": float(
+            accuracy_score(y_true, y_pred)
+        ),
+
+        "precision": float(
+            precision_score(
+                y_true,
+                y_pred,
+                zero_division=0,
+            )
+        ),
+
+        "sensitivity": float(sensitivity),
+
+        "recall": float(sensitivity),
+
+        "specificity": float(specificity),
+
+        "balanced_accuracy": float(
+            balanced_accuracy_score(
+                y_true,
+                y_pred,
+            )
+        ),
+
+        "f1": float(
+            f1_score(
+                y_true,
+                y_pred,
+                zero_division=0,
+            )
+        ),
+
+        "roc_auc": (
+            float(roc_auc)
+            if roc_auc is not None
+            else None
+        ),
+
+        "brier_score": float(
+            brier_score_loss(
+                y_true,
+                y_prob,
+            )
+        ),
+
+        "confusion_matrix": cm.tolist(),
+
+        "n_images": int(len(y_true)),
+
+        "n_participants": int(
+            len({
+                (
+                    record["label"],
+                    record["participant"],
+                )
+                for record in records
+            })
+        ),
+    }
+
+    metrics["confidence_intervals_95"] = (
+        participant_bootstrap_ci(
+            y_true,
+            y_pred,
+            records,
+        )
+    )
+
+    return metrics
+
+
+# ============================================================
+# SAVE INDIVIDUAL PREDICTIONS
+# ============================================================
+
+def save_predictions(
+    task,
+    model_name,
+    split_name,
+    records,
+    y_true,
+    y_pred,
+    y_prob,
+    output_dir,
+):
+
+    path = (
+        output_dir
+        / f"{task}_{model_name}_{split_name}_predictions.csv"
+    )
+
+    with open(
+        path,
+        "w",
+        newline="",
+        encoding="utf-8",
+    ) as file:
+
+        writer = csv.writer(file)
+
+        writer.writerow([
+            "participant",
+            "actual_label",
+            "predicted_label",
+            "pd_probability",
+        ])
+
+        for record, actual, predicted, probability in zip(
+            records,
+            y_true,
+            y_pred,
+            y_prob,
+        ):
+
+            writer.writerow([
+                record["participant"],
+
+                "PD" if actual == 1 else "HC",
+
+                "PD" if predicted == 1 else "HC",
+
+                float(probability),
+            ])
+
+    return path
+
+
+# ============================================================
+# SAVE CALIBRATION CURVE
+# ============================================================
+
+def save_calibration_plot(
+    task,
+    model_name,
+    validation_data,
+    test_data,
+    output_dir,
+):
+
+    plt.figure(figsize=(7, 6))
+
+    for split_name, y_true, y_prob in [
+
+        (
+            "Validation",
+            validation_data[0],
+            validation_data[1],
+        ),
+
+        (
+            "Test",
+            test_data[0],
+            test_data[1],
+        ),
+
+    ]:
+
+        fraction_positive, mean_probability = (
+            calibration_curve(
+                y_true,
+                y_prob,
+                n_bins=10,
+                strategy="uniform",
+            )
+        )
+
+        plt.plot(
+            mean_probability,
+            fraction_positive,
+            marker="o",
+            label=split_name,
+        )
+
+    plt.plot(
+        [0, 1],
+        [0, 1],
+        linestyle="--",
+        label="Perfect calibration",
+    )
+
+    plt.xlabel("Mean predicted probability")
+    plt.ylabel("Observed positive fraction")
+
+    plt.title(
+        f"{task.title()} - {model_name} Calibration"
+    )
+
+    plt.legend()
+    plt.grid(True)
+    plt.tight_layout()
+
+    path = (
+        output_dir
+        / f"{task}_{model_name}_calibration.png"
+    )
+
+    plt.savefig(
+        path,
+        dpi=200,
+    )
+
+    plt.close()
+
+    return path
+
+
+# ============================================================
+# COMPREHENSIVE WEIGHTED SCORE
+# ============================================================
+
+def calculate_weighted_score(metrics):
+
+    return (
+
+        0.20 * metrics["sensitivity"]
+
+        + 0.20 * metrics["specificity"]
+
+        + 0.15 * metrics["balanced_accuracy"]
+
+        + 0.15 * metrics["roc_auc"]
+
+        + 0.10 * metrics["f1"]
+
+        + 0.10 * (1 - metrics["brier_score"])
+
+        + 0.05 * metrics["accuracy"]
+
+        + 0.05 * metrics["precision"]
+
+    )
+
+
+# ============================================================
+# EVALUATE ONE DRAWING TASK
+# ============================================================
+
+def evaluate_task(task):
+
+    output_dir = REPORT_DIR / task
+
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    device = torch.device(
+        "cuda"
+        if torch.cuda.is_available()
+        else "cpu"
+    )
+
+    print("\n" + "=" * 65)
+
+    print(
+        f"{task.upper()} COMPLETE MODEL EVALUATION"
+    )
+
+    print("=" * 65)
+
+    print(f"Device: {device}")
+
+    (
+        train_records,
+        val_records,
+        test_records,
+        train_participants,
+        val_participants,
+        test_participants,
+    ) = trainer.build_datasets(task)
+
+    print("\nParticipant split reproduced:")
+
+    print(
+        f"Train: {len(train_participants)}"
+    )
+
+    print(
+        f"Validation: {len(val_participants)}"
+    )
+
+    print(
+        f"Test: {len(test_participants)}"
+    )
+
+    ranking = []
+
+    # Evaluate all eight saved architectures
+    for model_name in MODELS:
+
+        print("\n" + "-" * 65)
+
+        print(f"Evaluating {model_name}")
+
+        print("-" * 65)
+
+        model, checkpoint = load_model(
+            task,
+            model_name,
+            device,
+        )
+
+        image_size = checkpoint["image_size"]
+
+        _, eval_transform = (
+            trainer.create_transforms(
+                image_size
+            )
+        )
+
+        val_dataset = trainer.DrawingDataset(
+            val_records,
+            eval_transform,
+        )
+
+        test_dataset = trainer.DrawingDataset(
+            test_records,
+            eval_transform,
+        )
+
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=BATCH_SIZE,
+            shuffle=False,
+            num_workers=0,
+        )
+
+        test_loader = DataLoader(
+            test_dataset,
+            batch_size=BATCH_SIZE,
+            shuffle=False,
+            num_workers=0,
+        )
+
+        # ----------------------------------------
+        # VALIDATION EVALUATION
+        # ----------------------------------------
+
+        val_true, val_pred, val_prob = (
+            get_predictions(
+                model,
+                val_loader,
+                device,
+            )
+        )
+
+        val_metrics = calculate_metrics(
+            val_true,
+            val_pred,
+            val_prob,
+            val_records,
+        )
+
+        # ----------------------------------------
+        # TEST EVALUATION
+        # ----------------------------------------
+
+        test_true, test_pred, test_prob = (
+            get_predictions(
+                model,
+                test_loader,
+                device,
+            )
+        )
+
+        test_metrics = calculate_metrics(
+            test_true,
+            test_pred,
+            test_prob,
+            test_records,
+        )
+
+        # ----------------------------------------
+        # SAVE PREDICTIONS
+        # ----------------------------------------
+
+        save_predictions(
+            task,
+            model_name,
+            "validation",
+            val_records,
+            val_true,
+            val_pred,
+            val_prob,
+            output_dir,
+        )
+
+        save_predictions(
+            task,
+            model_name,
+            "test",
+            test_records,
+            test_true,
+            test_pred,
+            test_prob,
+            output_dir,
+        )
+
+        # ----------------------------------------
+        # SAVE CALIBRATION CURVE
+        # ----------------------------------------
+
+        save_calibration_plot(
+            task,
+            model_name,
+            (val_true, val_prob),
+            (test_true, test_prob),
+            output_dir,
+        )
+
+        # ----------------------------------------
+        # SAVE COMPLETE METRICS
+        # ----------------------------------------
+
+        result = {
+
+            "task": task,
+
+            "architecture": model_name,
+
+            "validation": val_metrics,
+
+            "test": test_metrics,
+
+        }
+
+        metrics_path = (
+            output_dir
+            / f"{task}_{model_name}_complete_metrics.json"
+        )
+
+        with open(
+            metrics_path,
+            "w",
+            encoding="utf-8",
+        ) as file:
+
+            json.dump(
+                result,
+                file,
+                indent=4,
+            )
+
+        # ----------------------------------------
+        # VALIDATION-BASED MODEL SCORE
+        # ----------------------------------------
+
+        if val_metrics["roc_auc"] is None:
+
+            raise ValueError(
+                f"Validation ROC-AUC unavailable "
+                f"for {model_name}."
+            )
+
+        score = calculate_weighted_score(
+            val_metrics
+        )
+
+        ranking.append({
+
+            "architecture": model_name,
+
+            "weighted_validation_score": score,
+
+            **{
+                f"validation_{key}": value
+
+                for key, value in val_metrics.items()
+
+                if isinstance(value, (int, float))
+            },
+
+        })
+
+        # ----------------------------------------
+        # DISPLAY METRICS
+        # ----------------------------------------
+
+        print(
+            f"Validation accuracy: "
+            f"{val_metrics['accuracy']:.4f}"
+        )
+
+        print(
+            f"Validation sensitivity: "
+            f"{val_metrics['sensitivity']:.4f}"
+        )
+
+        print(
+            f"Validation specificity: "
+            f"{val_metrics['specificity']:.4f}"
+        )
+
+        print(
+            f"Validation balanced accuracy: "
+            f"{val_metrics['balanced_accuracy']:.4f}"
+        )
+
+        print(
+            f"Validation ROC-AUC: "
+            f"{val_metrics['roc_auc']:.4f}"
+        )
+
+        print(
+            f"Validation F1: "
+            f"{val_metrics['f1']:.4f}"
+        )
+
+        print(
+            f"Validation Brier score: "
+            f"{val_metrics['brier_score']:.4f}"
+        )
+
+        print(
+            f"Weighted validation score: "
+            f"{score * 100:.2f}%"
+        )
+
+        print(
+            f"Test accuracy: "
+            f"{test_metrics['accuracy']:.4f}"
+        )
+
+        print(
+            f"Test sensitivity: "
+            f"{test_metrics['sensitivity']:.4f}"
+        )
+
+        print(
+            f"Test specificity: "
+            f"{test_metrics['specificity']:.4f}"
+        )
+
+        del model
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # ========================================================
+    # RANK MODELS USING VALIDATION SCORES ONLY
+    # ========================================================
+
+    ranking.sort(
+        key=lambda item: (
+            item["weighted_validation_score"],
+            item["validation_balanced_accuracy"],
+            -item["validation_brier_score"],
+        ),
+        reverse=True,
+    )
+
+    for rank, item in enumerate(
+        ranking,
+        start=1,
+    ):
+
+        item["rank"] = rank
+
+    # ========================================================
+    # SAVE CSV RANKING
+    # ========================================================
+
+    ranking_path = (
+        output_dir
+        / f"{task}_validation_model_ranking.csv"
+    )
+
+    fieldnames = [
+
+        "rank",
+
+        "architecture",
+
+        "weighted_validation_score",
+
+        "validation_accuracy",
+
+        "validation_sensitivity",
+
+        "validation_specificity",
+
+        "validation_balanced_accuracy",
+
+        "validation_roc_auc",
+
+        "validation_f1",
+
+        "validation_brier_score",
+
+        "validation_precision",
+
+        "validation_n_images",
+
+        "validation_n_participants",
+
+    ]
+
+    with open(
+        ranking_path,
+        "w",
+        newline="",
+        encoding="utf-8",
+    ) as file:
+
+        writer = csv.DictWriter(
+            file,
+            fieldnames=fieldnames,
+            extrasaction="ignore",
+        )
+
+        writer.writeheader()
+
+        writer.writerows(ranking)
+
+    # ========================================================
+    # SAVE JSON RANKING
+    # ========================================================
+
+    report = {
+
+        "task": task,
+
+        "selection_basis": (
+            "Validation metrics only"
+        ),
+
+        "weights": WEIGHTS,
+
+        "number_of_models": len(ranking),
+
+        "ranking": ranking,
+
+        "best_candidate": (
+            ranking[0]["architecture"]
+        ),
+
+        "important_note": (
+            "Models are ranked using validation metrics only. "
+            "Test metrics are reported separately. "
+            "Participant-level bootstrap confidence intervals "
+            "are used to account for participant grouping. "
+            "Test results have been inspected during this "
+            "experiment and should not be described as an "
+            "untouched final evaluation."
+        ),
+
+    }
+
+    json_path = (
+        output_dir
+        / f"{task}_validation_model_ranking.json"
+    )
+
+    with open(
+        json_path,
+        "w",
+        encoding="utf-8",
+    ) as file:
+
+        json.dump(
+            report,
+            file,
+            indent=4,
+        )
+
+    # ========================================================
+    # DISPLAY FINAL RANKING
+    # ========================================================
+
+    print("\n" + "=" * 65)
+
+    print(
+        f"{task.upper()} VALIDATION RANKING"
+    )
+
+    print("=" * 65)
+
+    for item in ranking:
+
+        print(
+
+            f"{item['rank']}. "
+
+            f"{item['architecture']}: "
+
+            f"{item['weighted_validation_score'] * 100:.2f}%"
+
+        )
+
+    print("\nBest validation candidate:")
+
+    print(
+        ranking[0]["architecture"]
+    )
+
+    print("\nRanking report:")
+
+    print(ranking_path)
+
+    print("\nJSON report:")
+
+    print(json_path)
+
+    print("\nEvaluation completed successfully.")
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+if __name__ == "__main__":
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "NeuroSense drawing model evaluation"
+        )
+    )
+
+    parser.add_argument(
+        "--task",
+        choices=[
+            "spiral",
+            "circle",
+            "meander",
+        ],
+        required=True,
+    )
+
+    args = parser.parse_args()
+
+    evaluate_task(args.task)
+
+
+==================================================
+FILE: ml\kinematics\train_kinematic.py
+==================================================
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    roc_auc_score,
+)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+
+# --------------------------------------------------
+# PATHS AND SETTINGS
+# --------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent
+
+PROCESSED_DIR = BASE_DIR / "processed_trajectories"
+AUGMENTED_DIR = BASE_DIR / "augmented_spiral_v2"
+SPLIT_FILE = BASE_DIR / "splits" / "participant_split_manifest.csv"
+
+MODEL_DIR = BASE_DIR.parent / "models"
+REPORT_DIR = BASE_DIR / "reports"
+
+MODEL_PATH = MODEL_DIR / "spiral_kinematic_model.joblib"
+REPORT_PATH = REPORT_DIR / "kinematic_training_metrics.json"
+
+RANDOM_STATE = 42
+
+
+# --------------------------------------------------
+# FEATURE EXTRACTION
+# --------------------------------------------------
+
+def extract_features(df: pd.DataFrame) -> dict:
+    """
+    Extract movement features using x, y and timestamp_ms.
+
+    Derivatives are calculated from positions and timestamps
+    so that the same feature extraction can be used for
+    training and later live predictions.
+    """
+
+    x = df["x"].to_numpy(dtype=float)
+    y = df["y"].to_numpy(dtype=float)
+    t = df["timestamp_ms"].to_numpy(dtype=float)
+
+    valid = (
+        np.isfinite(x)
+        & np.isfinite(y)
+        & np.isfinite(t)
+    )
+
+    x = x[valid]
+    y = y[valid]
+    t = t[valid]
+
+    if len(x) < 3:
+        raise ValueError("Trajectory has too few valid points.")
+
+    # Calculate time differences in seconds.
+    dt_all = np.diff(t) / 1000.0
+
+    dx_all = np.diff(x)
+    dy_all = np.diff(y)
+
+    # Ignore invalid time intervals without deleting source rows.
+    valid_intervals = (
+        np.isfinite(dt_all)
+        & (dt_all > 0)
+    )
+
+    dt = dt_all[valid_intervals]
+    dx = dx_all[valid_intervals]
+    dy = dy_all[valid_intervals]
+
+    if len(dt) < 2:
+        raise ValueError("Not enough valid time intervals.")
+
+    # Velocity.
+    vx = dx / dt
+    vy = dy / dt
+
+    speed = np.hypot(vx, vy)
+
+    # Acceleration using interval midpoint timing.
+    acceleration_dt = (dt[:-1] + dt[1:]) / 2.0
+
+    ax = np.diff(vx) / acceleration_dt
+    ay = np.diff(vy) / acceleration_dt
+
+    acceleration = np.hypot(ax, ay)
+
+    # Jerk.
+    if len(ax) >= 2:
+        jerk_dt = (
+            acceleration_dt[:-1] + acceleration_dt[1:]
+        ) / 2.0
+
+        jx = np.diff(ax) / jerk_dt
+        jy = np.diff(ay) / jerk_dt
+
+        jerk = np.hypot(jx, jy)
+    else:
+        jerk = np.array([], dtype=float)
+
+    # Geometric measurements.
+    path_length = float(np.sum(np.hypot(dx, dy)))
+
+    duration = float((t[-1] - t[0]) / 1000.0)
+
+    direct_distance = float(
+        np.hypot(x[-1] - x[0], y[-1] - y[0])
+    )
+
+    # Statistical helpers.
+    def mean(values):
+        return float(np.mean(values)) if len(values) else 0.0
+
+    def std(values):
+        return float(np.std(values)) if len(values) else 0.0
+
+    def median(values):
+        return float(np.median(values)) if len(values) else 0.0
+
+    def percentile(values, q):
+        return float(np.percentile(values, q)) if len(values) else 0.0
+
+    mean_speed = mean(speed)
+    mean_acceleration = mean(acceleration)
+    mean_jerk = mean(jerk)
+
+    return {
+        "duration_s": duration,
+        "point_count": len(x),
+        "valid_interval_count": len(dt),
+
+        "path_length": path_length,
+        "direct_distance": direct_distance,
+        "straightness": (
+            direct_distance / path_length
+            if path_length > 0 else 0.0
+        ),
+
+        "mean_speed": mean_speed,
+        "std_speed": std(speed),
+        "median_speed": median(speed),
+        "p90_speed": percentile(speed, 90),
+
+        "mean_acceleration": mean_acceleration,
+        "std_acceleration": std(acceleration),
+        "median_acceleration": median(acceleration),
+        "p90_acceleration": percentile(acceleration, 90),
+
+        "mean_jerk": mean_jerk,
+        "std_jerk": std(jerk),
+        "median_jerk": median(jerk),
+        "p90_jerk": percentile(jerk, 90),
+
+        "speed_cv": (
+            std(speed) / mean_speed
+            if mean_speed > 0 else 0.0
+        ),
+
+        "acceleration_cv": (
+            std(acceleration) / mean_acceleration
+            if mean_acceleration > 0 else 0.0
+        ),
+
+        "jerk_cv": (
+            std(jerk) / mean_jerk
+            if mean_jerk > 0 else 0.0
+        ),
+
+        "pause_fraction": (
+            float(np.mean(speed < 5))
+            if len(speed) else 0.0
+        ),
+
+        "duplicate_timestamp_count": int(
+            np.sum(np.diff(t) == 0)
+        ),
+    }
+
+
+# --------------------------------------------------
+# LOAD REAL PARTICIPANTS
+# --------------------------------------------------
+
+def participant_features(path: Path):
+    df = pd.read_csv(path)
+
+    features = extract_features(df)
+
+    participant_id = str(df["participant_id"].iloc[0])
+    label = str(df["label"].iloc[0]).strip().upper()
+
+    return participant_id, label, features
+
+
+def load_real_participants():
+
+    rows = []
+
+    for path in sorted(PROCESSED_DIR.glob("*.csv")):
+
+        participant_id, label, features = participant_features(path)
+
+        rows.append({
+            "participant_id": participant_id,
+            "label": label,
+            **features,
+        })
+
+    if not rows:
+        raise ValueError("No real participant CSV files found.")
+
+    return pd.DataFrame(rows)
+
+
+# --------------------------------------------------
+# LOAD TRAINING AUGMENTATIONS ONLY
+# --------------------------------------------------
+
+def load_training_augmentations():
+
+    rows = []
+
+    for path in sorted(AUGMENTED_DIR.glob("*.csv")):
+
+        df = pd.read_csv(path)
+
+        # Identify the original participant.
+        participant_id = str(
+            df["augmentation_parent_id"].iloc[0]
+        )
+
+        label = str(
+            df["label"].iloc[0]
+        ).strip().upper()
+
+        augmentation_split = str(
+            df["augmentation_split"].iloc[0]
+        ).strip().lower()
+
+        # Only training augmentations are permitted.
+        if augmentation_split != "train":
+            continue
+
+        features = extract_features(df)
+
+        rows.append({
+            "participant_id": participant_id,
+            "label": label,
+            **features,
+        })
+
+    if not rows:
+        raise ValueError("No training augmentations were found.")
+
+    return pd.DataFrame(rows)
+
+
+# --------------------------------------------------
+# TRAINING AND EVALUATION
+# --------------------------------------------------
+
+def main():
+
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+
+    print("[KINEMATIC] Loading participant split...")
+
+    split = pd.read_csv(SPLIT_FILE)
+
+    split.columns = [
+        column.strip().lower()
+        for column in split.columns
+    ]
+
+    required_columns = {
+        "participant_id",
+        "label",
+        "split",
+    }
+
+    if not required_columns.issubset(split.columns):
+        raise ValueError(
+            f"Split manifest must contain {required_columns}"
+        )
+
+    print("[KINEMATIC] Loading real trajectories...")
+
+    real = load_real_participants()
+
+    # Match real participant records with the split manifest.
+    real = real.merge(
+        split[["participant_id", "split"]],
+        on="participant_id",
+        how="left",
+        validate="one_to_one",
+    )
+
+    if real["split"].isna().any():
+        raise ValueError(
+            "Some real participants have no split assignment."
+        )
+
+    # Separate the original participants.
+    train_real = real[
+        real["split"].str.lower() == "train"
+    ].copy()
+
+    validation = real[
+        real["split"].str.lower().isin(["validation", "val"])
+    ].copy()
+
+    test = real[
+        real["split"].str.lower() == "test"
+    ].copy()
+
+    if train_real.empty or validation.empty or test.empty:
+        raise ValueError(
+            "Training, validation or test participant group is empty."
+        )
+
+    print("[KINEMATIC] Loading training augmentations...")
+
+    augmented = load_training_augmentations()
+
+    # Keep only augmentations whose parent is in training.
+    train_ids = set(train_real["participant_id"])
+
+    augmented = augmented[
+        augmented["participant_id"].isin(train_ids)
+    ].copy()
+
+    # Check that synthetic labels match their original participants.
+    parent_labels = train_real.set_index(
+        "participant_id"
+    )["label"].to_dict()
+
+    for _, row in augmented.iterrows():
+
+        expected_label = parent_labels[row["participant_id"]]
+
+        if row["label"] != expected_label:
+            raise ValueError(
+                f"Label mismatch for augmentation of "
+                f"{row['participant_id']}"
+            )
+
+    if augmented.empty:
+        raise ValueError(
+            "No training augmentations match training participants."
+        )
+
+    # Feature columns only.
+    feature_columns = [
+        column for column in real.columns
+        if column not in {
+            "participant_id",
+            "label",
+            "split",
+        }
+    ]
+
+    # Training data: original training participants + their augmentations.
+    X_train = pd.concat(
+        [
+            train_real[feature_columns],
+            augmented[feature_columns],
+        ],
+        ignore_index=True,
+    )
+
+    y_train = pd.concat(
+        [
+            train_real["label"],
+            augmented["label"],
+        ],
+        ignore_index=True,
+    )
+
+    # Validation and test contain real participants only.
+    X_val = validation[feature_columns]
+    y_val = validation["label"]
+
+    X_test = test[feature_columns]
+    y_test = test["label"]
+
+    print("\n========== DATA SUMMARY ==========")
+
+    print("Real training participants:", len(train_real))
+    print("Training augmentations:", len(augmented))
+    print("Validation participants:", len(validation))
+    print("Test participants:", len(test))
+
+    print("\nTraining class counts:")
+    print(y_train.value_counts())
+
+    # --------------------------------------------------
+    # CLASSIFIER
+    # --------------------------------------------------
+
+    pipeline = Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+
+        ("scaler", StandardScaler()),
+
+        ("classifier", RandomForestClassifier(
+            n_estimators=400,
+            max_depth=5,
+            min_samples_leaf=2,
+            class_weight="balanced",
+            random_state=RANDOM_STATE,
+        )),
+    ])
+
+    print("\n[KINEMATIC] Training model...")
+
+    pipeline.fit(X_train, y_train)
+
+    # --------------------------------------------------
+    # VALIDATION EVALUATION
+    # --------------------------------------------------
+
+    val_predictions = pipeline.predict(X_val)
+
+    print("\n========== VALIDATION RESULTS ==========")
+
+    print(
+        "Accuracy:",
+        accuracy_score(y_val, val_predictions)
+    )
+
+    print(
+        classification_report(
+            y_val,
+            val_predictions,
+            zero_division=0,
+        )
+    )
+
+    print("Confusion matrix:")
+    print(confusion_matrix(y_val, val_predictions))
+
+    # --------------------------------------------------
+    # FINAL TEST EVALUATION
+    # --------------------------------------------------
+
+    test_predictions = pipeline.predict(X_test)
+
+    print("\n========== TEST RESULTS ==========")
+
+    print(
+        "Accuracy:",
+        accuracy_score(y_test, test_predictions)
+    )
+
+    print(
+        classification_report(
+            y_test,
+            test_predictions,
+            zero_division=0,
+        )
+    )
+
+    print("Confusion matrix:")
+    print(confusion_matrix(y_test, test_predictions))
+
+    classes = list(pipeline.classes_)
+
+    if "PD" not in classes:
+        raise ValueError("PD class is missing from model classes.")
+
+    pd_index = classes.index("PD")
+
+    test_probabilities = pipeline.predict_proba(X_test)[:, pd_index]
+
+    test_binary = (
+        y_test.to_numpy() == "PD"
+    ).astype(int)
+
+    try:
+        test_auc = float(
+            roc_auc_score(test_binary, test_probabilities)
+        )
+    except ValueError:
+        test_auc = None
+
+    # --------------------------------------------------
+    # SAVE MODEL
+    # --------------------------------------------------
+
+    model_bundle = {
+        "pipeline": pipeline,
+        "feature_columns": feature_columns,
+        "classes": classes,
+        "positive_class": "PD",
+        "task": "spiral",
+        "version": "1.0",
+        "input_features": [
+            "x",
+            "y",
+            "timestamp_ms",
+        ],
+    }
+
+    joblib.dump(model_bundle, MODEL_PATH)
+
+    # --------------------------------------------------
+    # SAVE METRICS
+    # --------------------------------------------------
+
+    metrics = {
+        "train_real_participants": len(train_real),
+        "train_augmentations": len(augmented),
+        "validation_participants": len(validation),
+        "test_participants": len(test),
+
+        "validation_accuracy": float(
+            accuracy_score(y_val, val_predictions)
+        ),
+
+        "test_accuracy": float(
+            accuracy_score(y_test, test_predictions)
+        ),
+
+        "test_roc_auc": test_auc,
+
+        "test_confusion_matrix": confusion_matrix(
+            y_test,
+            test_predictions,
+        ).tolist(),
+
+        "feature_columns": feature_columns,
+        "classes": classes,
+
+        "note": (
+            "Exploratory research model based on a small participant "
+            "dataset. Not clinically validated and not intended for "
+            "medical diagnosis."
+        ),
+    }
+
+    with open(REPORT_PATH, "w", encoding="utf-8") as file:
+        json.dump(metrics, file, indent=2)
+
+    print("\n========== SAVED FILES ==========")
+
+    print("Model:", MODEL_PATH)
+    print("Metrics:", REPORT_PATH)
+
+    print("\n[KINEMATIC] Training complete.")
+
+
+if __name__ == "__main__":
+    main()
+
+
+==================================================
+FILE: ml\kinematics\compare_three_task_deep_models.py
+==================================================
+
+"""
+NeuroSense: Three-Task Kinematic Deep Learning Comparison
+
+Tasks:
+    1. Spiral
+    2. Circle
+    3. Meander
+
+Architectures:
+    1. LSTM
+    2. BiLSTM
+    3. GRU
+    4. 1D-CNN
+    5. CNN-LSTM
+    6. CNN-BiGRU
+
+Total: 18 independent experiments.
+
+Protocol:
+    - Participant-level split verification
+    - Training-only StandardScaler fitting
+    - AdamW optimizer
+    - BCEWithLogitsLoss
+    - Early stopping using validation loss
+    - Model selection using weighted validation score
+    - Test evaluation only for the selected model per task
+
+IMPORTANT:
+    This is an exploratory research experiment.
+    Circle and meander synthetic provenance is preserved.
+"""
+
+import os
+import sys
+import json
+import random
+import warnings
+from pathlib import Path
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+import matplotlib
+
+matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt
+
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    confusion_matrix,
+    balanced_accuracy_score,
+    roc_auc_score,
+    brier_score_loss,
+)
+from sklearn.calibration import calibration_curve
+
+import joblib
+
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+DATA_DIR = PROJECT_ROOT / "three_task_sequences"
+
+ARRAY_PATH = DATA_DIR / "three_task_sequences.npy"
+METADATA_PATH = DATA_DIR / "three_task_metadata.csv"
+
+REPORT_DIR = (
+    PROJECT_ROOT
+    / "reports"
+    / "three_task_deep_comparison"
+)
+
+MODEL_DIR = (
+    PROJECT_ROOT.parent
+    / "models"
+    / "three_task_deep_comparison"
+)
+
+TASKS = ["spiral", "circle", "meander"]
+
+ARCHITECTURES = [
+    "LSTM",
+    "BiLSTM",
+    "GRU",
+    "1D-CNN",
+    "CNN-LSTM",
+    "CNN-BiGRU",
+]
+
+SEED = 42
+
+SEQUENCE_LENGTH = 128
+INPUT_CHANNELS = 9
+
+BATCH_SIZE = 16
+MAX_EPOCHS = 80
+PATIENCE = 12
+
+LEARNING_RATE = 0.001
+WEIGHT_DECAY = 0.01
+
+CLASSIFICATION_THRESHOLD = 0.5
+
+HIDDEN_SIZE = 32
+DROPOUT = 0.30
+
+DEVICE = torch.device("cpu")
+
+EXPECTED_TASK_COUNTS = {
+    "spiral": 58,
+    "circle": 58,
+    "meander": 58,
+}
+
+EXPECTED_SPLIT_COUNTS = {
+    "train": 41,
+    "validation": 8,
+    "test": 9,
+}
+
+SCORE_WEIGHTS = {
+    "sensitivity": 0.20,
+    "specificity": 0.20,
+    "balanced_accuracy": 0.15,
+    "roc_auc": 0.15,
+    "f1_score": 0.10,
+    "brier_skill": 0.10,
+    "accuracy": 0.05,
+    "precision": 0.05,
+}
+
+REQUIRED_METADATA_COLUMNS = [
+    "participant_id",
+    "label",
+    "split",
+    "task",
+    "data_origin",
+    "source_file",
+]
+
+REPORT_DIR.mkdir(parents=True, exist_ok=True)
+MODEL_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# ============================================================
+# 2. REPRODUCIBILITY
+# ============================================================
+
+def set_seed(seed=SEED):
+
+    random.seed(seed)
+    np.random.seed(seed)
+
+    torch.manual_seed(seed)
+
+    torch.use_deterministic_algorithms(True)
+
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+set_seed()
+
+torch.set_num_threads(
+    min(4, os.cpu_count() or 1)
+)
+
+print("\n" + "=" * 70)
+print("NEUROSENSE KINEMATIC DEEP LEARNING COMPARISON")
+print("=" * 70)
+
+print("Project directory:", PROJECT_ROOT)
+print("Dataset directory:", DATA_DIR)
+print("Device:", DEVICE)
+print("Python version:", sys.version.split()[0])
+print("PyTorch version:", torch.__version__)
+print("Random seed:", SEED)
+
+print("\nPlanned experiments:", len(TASKS) * len(ARCHITECTURES))
+print("Tasks:", TASKS)
+print("Architectures:", ARCHITECTURES)
+
+print("\n[STATUS] Training script execution started.")
+
+
+# ============================================================
+# 3. DATASET VALIDATION
+# ============================================================
+
+def validate_dataset():
+
+    print("\n" + "=" * 70)
+    print("STEP 1: DATASET VALIDATION")
+    print("=" * 70)
+
+    if not ARRAY_PATH.exists():
+        raise FileNotFoundError(
+            f"Dataset array not found: {ARRAY_PATH}"
+        )
+
+    if not METADATA_PATH.exists():
+        raise FileNotFoundError(
+            f"Metadata file not found: {METADATA_PATH}"
+        )
+
+    X = np.load(
+        ARRAY_PATH,
+        allow_pickle=False
+    )
+
+    metadata = pd.read_csv(METADATA_PATH)
+
+    print("Array shape:", X.shape)
+    print("Array dtype:", X.dtype)
+    print("Metadata shape:", metadata.shape)
+
+    if X.ndim != 3:
+        raise ValueError(
+            "Expected a 3-dimensional sequence array."
+        )
+
+    if X.shape[1] != SEQUENCE_LENGTH:
+        raise ValueError(
+            f"Expected sequence length {SEQUENCE_LENGTH}, "
+            f"received {X.shape[1]}."
+        )
+
+    if X.shape[2] != INPUT_CHANNELS:
+        raise ValueError(
+            f"Expected {INPUT_CHANNELS} channels, "
+            f"received {X.shape[2]}."
+        )
+
+    if X.shape[0] != len(metadata):
+        raise ValueError(
+            "Number of sequences does not match "
+            "number of metadata records."
+        )
+
+    missing_columns = [
+        col for col in REQUIRED_METADATA_COLUMNS
+        if col not in metadata.columns
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            f"Missing metadata columns: {missing_columns}"
+        )
+
+    if not np.issubdtype(X.dtype, np.number):
+        raise TypeError(
+            "Sequence array must contain numerical values."
+        )
+
+    if not np.isfinite(X).all():
+        raise ValueError(
+            "Dataset contains NaN or infinite values."
+        )
+
+    if metadata[REQUIRED_METADATA_COLUMNS].isnull().any().any():
+        raise ValueError(
+            "Required metadata columns contain missing values."
+        )
+
+    # Normalize metadata strings.
+
+    metadata = metadata.copy()
+
+    metadata["participant_id"] = (
+        metadata["participant_id"].astype(str).str.strip()
+    )
+
+    metadata["task"] = (
+        metadata["task"].astype(str).str.strip().str.lower()
+    )
+
+    metadata["split"] = (
+        metadata["split"].astype(str).str.strip().str.lower()
+    )
+
+    metadata["data_origin"] = (
+        metadata["data_origin"].astype(str).str.strip()
+    )
+
+    metadata["source_file"] = (
+        metadata["source_file"].astype(str).str.strip()
+    )
+
+    # Standardize split names.
+
+    split_mapping = {
+        "train": "train",
+        "training": "train",
+        "val": "validation",
+        "valid": "validation",
+        "validation": "validation",
+        "test": "test",
+    }
+
+    metadata["split"] = metadata["split"].map(
+        split_mapping
+    )
+
+    if metadata["split"].isnull().any():
+        raise ValueError(
+            "Unknown split values found in metadata."
+        )
+
+    # Standardize labels.
+
+    label_mapping = {
+        "HC": 0,
+        "CONTROL": 0,
+        "HEALTHY": 0,
+        "PD": 1,
+        "PARKINSON": 1,
+        "PARKINSON'S": 1,
+        "PARKINSONS": 1,
+        "PATIENT": 1,
+    }
+
+    raw_labels = (
+        metadata["label"].astype(str).str.strip().str.upper()
+    )
+
+    unknown_labels = set(raw_labels.unique()) - set(
+        label_mapping.keys()
+    )
+
+    if unknown_labels:
+        raise ValueError(
+            f"Unknown class labels: {unknown_labels}. "
+            "Update label_mapping only after verifying "
+            "their meaning."
+        )
+
+    metadata["label_binary"] = raw_labels.map(
+        label_mapping
+    ).astype(int)
+
+    # Verify tasks.
+
+    unknown_tasks = set(metadata["task"].unique()) - set(TASKS)
+
+    if unknown_tasks:
+        raise ValueError(
+            f"Unexpected drawing tasks: {unknown_tasks}"
+        )
+
+    for task in TASKS:
+
+        task_data = metadata[
+            metadata["task"] == task
+        ]
+
+        if len(task_data) != EXPECTED_TASK_COUNTS[task]:
+            raise ValueError(
+                f"{task}: expected "
+                f"{EXPECTED_TASK_COUNTS[task]} samples, "
+                f"found {len(task_data)}."
+            )
+
+        split_counts = task_data["split"].value_counts()
+
+        for split, expected_count in EXPECTED_SPLIT_COUNTS.items():
+
+            actual_count = int(
+                split_counts.get(split, 0)
+            )
+
+            if actual_count != expected_count:
+                raise ValueError(
+                    f"{task}: expected {expected_count} "
+                    f"{split} samples, found {actual_count}."
+                )
+
+    if metadata["participant_id"].nunique() != 58:
+        raise ValueError(
+            "Expected 58 unique participants. "
+            "Please inspect participant_id metadata."
+        )
+
+    print("\nDataset distribution:")
+
+    print(
+        metadata.groupby(
+            ["task", "split"]
+        ).size().unstack(fill_value=0)
+    )
+
+    print(
+        "\nUnique participants:",
+        metadata["participant_id"].nunique()
+    )
+
+    print("\nClass distribution:")
+
+    print(
+        metadata.groupby(
+            ["task", "split", "label_binary"]
+        ).size()
+    )
+
+    print("\nData origin distribution:")
+
+    print(
+        metadata.groupby(
+            ["task", "data_origin"]
+        ).size()
+    )
+
+    # Save provenance report.
+
+    provenance = (
+        metadata.groupby(
+            ["task", "data_origin"]
+        )
+        .size()
+        .reset_index(name="sample_count")
+    )
+
+    provenance.to_csv(
+        REPORT_DIR / "data_provenance_summary.csv",
+        index=False
+    )
+
+    print("\n[PASS] Dataset structure validated.")
+
+    return X.astype(np.float32), metadata
+
+
+# ============================================================
+# 4. PARTICIPANT-LEVEL LEAKAGE CHECK
+# ============================================================
+
+def check_participant_leakage(metadata):
+
+    print("\n" + "=" * 70)
+    print("STEP 2: PARTICIPANT-LEVEL LEAKAGE CHECK")
+    print("=" * 70)
+
+    participant_splits = (
+        metadata.groupby("participant_id")["split"]
+        .nunique()
+    )
+
+    leaked_participants = participant_splits[
+        participant_splits > 1
+    ]
+
+    if len(leaked_participants) > 0:
+
+        raise ValueError(
+            "PARTICIPANT LEAKAGE DETECTED.\n"
+            f"Participants appearing in multiple splits: "
+            f"{leaked_participants.index.tolist()}"
+        )
+
+    print(
+        "[PASS] No participant occurs in multiple splits."
+    )
+
+    print(
+        "[INFO] Participants may occur across different "
+        "drawing tasks, but retain the same assigned split."
+    )
+
+
+# ============================================================
+# 5. DEEP LEARNING ARCHITECTURES
+# ============================================================
+
+class KinematicClassifier(nn.Module):
+
+    def __init__(
+        self,
+        architecture,
+        input_channels=INPUT_CHANNELS,
+        hidden_size=HIDDEN_SIZE,
+        dropout=DROPOUT
+    ):
+
+        super().__init__()
+
+        self.architecture = architecture
+
+        if architecture == "LSTM":
+
+            self.encoder = nn.LSTM(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True
+            )
+
+            output_size = hidden_size
+
+        elif architecture == "BiLSTM":
+
+            self.encoder = nn.LSTM(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True,
+                bidirectional=True
+            )
+
+            output_size = hidden_size * 2
+
+        elif architecture == "GRU":
+
+            self.encoder = nn.GRU(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True
+            )
+
+            output_size = hidden_size
+
+        elif architecture == "1D-CNN":
+
+            self.encoder = nn.Sequential(
+
+                nn.Conv1d(
+                    input_channels,
+                    32,
+                    kernel_size=5,
+                    padding=2
+                ),
+
+                nn.BatchNorm1d(32),
+                nn.ReLU(),
+                nn.MaxPool1d(2),
+
+                nn.Conv1d(
+                    32,
+                    64,
+                    kernel_size=3,
+                    padding=1
+                ),
+
+                nn.BatchNorm1d(64),
+                nn.ReLU(),
+
+                nn.AdaptiveAvgPool1d(1),
+                nn.Flatten()
+            )
+
+            output_size = 64
+
+        elif architecture in ["CNN-LSTM", "CNN-BiGRU"]:
+
+            self.cnn = nn.Sequential(
+
+                nn.Conv1d(
+                    input_channels,
+                    32,
+                    kernel_size=5,
+                    padding=2
+                ),
+
+                nn.ReLU(),
+                nn.MaxPool1d(2),
+
+                nn.Conv1d(
+                    32,
+                    64,
+                    kernel_size=3,
+                    padding=1
+                ),
+
+                nn.ReLU()
+            )
+
+            if architecture == "CNN-LSTM":
+
+                self.rnn = nn.LSTM(
+                    input_size=64,
+                    hidden_size=hidden_size,
+                    batch_first=True
+                )
+
+                output_size = hidden_size
+
+            else:
+
+                self.rnn = nn.GRU(
+                    input_size=64,
+                    hidden_size=hidden_size,
+                    batch_first=True,
+                    bidirectional=True
+                )
+
+                output_size = hidden_size * 2
+
+        else:
+
+            raise ValueError(
+                f"Unknown architecture: {architecture}"
+            )
+
+        self.classifier = nn.Sequential(
+
+            nn.Dropout(dropout),
+
+            nn.Linear(
+                output_size,
+                16
+            ),
+
+            nn.ReLU(),
+
+            nn.Dropout(dropout),
+
+            nn.Linear(16, 1)
+        )
+
+    
+    def forward(self, x):
+
+        # Input shape: [batch, sequence_length, channels]
+
+        if self.architecture in [
+            "LSTM",
+            "BiLSTM",
+            "GRU"
+        ]:
+
+            # Get the encoder output and hidden state.
+            _, state = self.encoder(x)
+
+            # LSTM returns (hidden_state, cell_state).
+            # GRU returns only hidden_state.
+            hidden = (
+                state[0]
+                if isinstance(state, tuple)
+                else state
+            )
+
+            if self.architecture == "BiLSTM":
+
+                # Combine forward and backward hidden states.
+                features = torch.cat(
+                    [hidden[-2], hidden[-1]],
+                    dim=1
+                )
+
+            else:
+
+                features = hidden[-1]
+
+        elif self.architecture == "1D-CNN":
+
+            features = self.encoder(
+                x.transpose(1, 2)
+            )
+
+        else:
+
+            # CNN feature extraction.
+            features = self.cnn(
+                x.transpose(1, 2)
+            )
+
+            features = features.transpose(1, 2)
+
+            # Recurrent feature extraction.
+            _, state = self.rnn(features)
+
+            hidden = (
+                state[0]
+                if isinstance(state, tuple)
+                else state
+            )
+
+            if self.architecture == "CNN-BiGRU":
+
+                features = torch.cat(
+                    [hidden[-2], hidden[-1]],
+                    dim=1
+                )
+
+            else:
+
+                features = hidden[-1]
+
+        # Binary classification.
+        logits = self.classifier(features)
+
+        return logits.squeeze(-1)
+
+# ============================================================
+# 6. METRICS
+# ============================================================
+
+def calculate_metrics(y_true, probabilities):
+
+    y_true = np.asarray(y_true).astype(int)
+
+    probabilities = np.asarray(
+        probabilities
+    ).astype(float)
+
+    predictions = (
+        probabilities >= CLASSIFICATION_THRESHOLD
+    ).astype(int)
+
+    tn, fp, fn, tp = confusion_matrix(
+        y_true,
+        predictions,
+        labels=[0, 1]
+    ).ravel()
+
+    sensitivity = (
+        tp / (tp + fn)
+        if (tp + fn) > 0 else 0.0
+    )
+
+    specificity = (
+        tn / (tn + fp)
+        if (tn + fp) > 0 else 0.0
+    )
+
+    accuracy = accuracy_score(
+        y_true,
+        predictions
+    )
+
+    precision = precision_score(
+        y_true,
+        predictions,
+        zero_division=0
+    )
+
+    f1 = f1_score(
+        y_true,
+        predictions,
+        zero_division=0
+    )
+
+    balanced_acc = balanced_accuracy_score(
+        y_true,
+        predictions
+    )
+
+    if len(np.unique(y_true)) == 2:
+
+        auc = roc_auc_score(
+            y_true,
+            probabilities
+        )
+
+    else:
+
+        auc = float("nan")
+
+    brier = brier_score_loss(
+        y_true,
+        probabilities
+    )
+
+    brier_skill = 1.0 - brier
+
+    metrics = {
+
+        "accuracy": float(accuracy),
+
+        "precision": float(precision),
+
+        "sensitivity": float(sensitivity),
+
+        "specificity": float(specificity),
+
+        "balanced_accuracy": float(balanced_acc),
+
+        "roc_auc": float(auc),
+
+        "f1_score": float(f1),
+
+        "brier_score": float(brier),
+
+        "brier_skill": float(brier_skill),
+
+        "true_negative": int(tn),
+
+        "false_positive": int(fp),
+
+        "false_negative": int(fn),
+
+        "true_positive": int(tp),
+    }
+
+    if np.isfinite(auc):
+
+        weighted_score = sum(
+            SCORE_WEIGHTS[key] * metrics[key]
+            for key in SCORE_WEIGHTS
+        )
+
+    else:
+
+        weighted_score = float("nan")
+
+    metrics["weighted_validation_score"] = float(
+        weighted_score
+    )
+
+    return metrics, predictions
+
+
+# ============================================================
+# 7. DATA PREPARATION
+# ============================================================
+
+def prepare_task_data(X, metadata, task):
+
+    print("\nPreparing task:", task.upper())
+
+    task_indices = metadata.index[
+        metadata["task"] == task
+    ].to_numpy()
+
+    task_metadata = metadata.loc[
+        task_indices
+    ].reset_index(drop=True)
+
+    task_X = X[task_indices]
+
+    task_y = task_metadata[
+        "label_binary"
+    ].to_numpy(dtype=np.float32)
+
+    split_indices = {}
+
+    for split in [
+        "train",
+        "validation",
+        "test"
+    ]:
+
+        split_indices[split] = np.where(
+            task_metadata["split"].to_numpy() == split
+        )[0]
+
+        if len(split_indices[split]) == 0:
+
+            raise ValueError(
+                f"{task}: empty {split} split."
+            )
+
+        split_labels = task_y[
+            split_indices[split]
+        ]
+
+        if len(np.unique(split_labels)) != 2:
+
+            raise ValueError(
+                f"{task}: {split} split must contain "
+                "both HC and PD classes."
+            )
+
+    train_idx = split_indices["train"]
+    val_idx = split_indices["validation"]
+    test_idx = split_indices["test"]
+
+    # Fit scaler exclusively on training data.
+
+    scaler = StandardScaler()
+
+    train_flat = task_X[
+        train_idx
+    ].reshape(-1, INPUT_CHANNELS)
+
+    scaler.fit(train_flat)
+
+    def transform_sequences(indices):
+
+        raw = task_X[indices]
+
+        n, seq_len, channels = raw.shape
+
+        transformed = scaler.transform(
+            raw.reshape(-1, channels)
+        )
+
+        return transformed.reshape(
+            n,
+            seq_len,
+            channels
+        ).astype(np.float32)
+
+    X_train = transform_sequences(train_idx)
+    X_val = transform_sequences(val_idx)
+    X_test = transform_sequences(test_idx)
+
+    y_train = task_y[train_idx]
+    y_val = task_y[val_idx]
+    y_test = task_y[test_idx]
+
+    # Save task scaler.
+
+    task_model_dir = MODEL_DIR / task
+
+    task_model_dir.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    joblib.dump(
+        scaler,
+        task_model_dir / "sequence_scaler.joblib"
+    )
+
+    print("Training samples:", len(y_train))
+    print("Validation samples:", len(y_val))
+    print("Test samples:", len(y_test))
+
+    print(
+        "Training class counts:",
+        np.bincount(y_train.astype(int)).tolist()
+    )
+
+    print(
+        "Validation class counts:",
+        np.bincount(y_val.astype(int)).tolist()
+    )
+
+    print(
+        "Test class counts:",
+        np.bincount(y_test.astype(int)).tolist()
+    )
+
+    return {
+        "X_train": X_train,
+        "X_val": X_val,
+        "X_test": X_test,
+        "y_train": y_train,
+        "y_val": y_val,
+        "y_test": y_test,
+        "task_metadata": task_metadata,
+        "train_idx": train_idx,
+        "val_idx": val_idx,
+        "test_idx": test_idx,
+        "scaler": scaler,
+        "task_model_dir": task_model_dir,
+    }
+
+
+# ============================================================
+# 8. TENSOR AND DATA LOADER UTILITIES
+# ============================================================
+
+def make_loader(X, y, shuffle=False):
+
+    dataset = TensorDataset(
+        torch.tensor(X, dtype=torch.float32),
+        torch.tensor(y, dtype=torch.float32)
+    )
+
+    generator = torch.Generator()
+
+    generator.manual_seed(SEED)
+
+    return DataLoader(
+        dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=shuffle,
+        generator=generator,
+        num_workers=0
+    )
+
+
+def evaluate_loss(model, loader, criterion):
+
+    model.eval()
+
+    total_loss = 0.0
+    total_samples = 0
+
+    all_probabilities = []
+    all_labels = []
+
+    with torch.no_grad():
+
+        for batch_X, batch_y in loader:
+
+            batch_X = batch_X.to(DEVICE)
+            batch_y = batch_y.to(DEVICE)
+
+            logits = model(batch_X)
+
+            loss = criterion(
+                logits,
+                batch_y
+            )
+
+            probabilities = torch.sigmoid(
+                logits
+            )
+
+            total_loss += (
+                loss.item() * len(batch_y)
+            )
+
+            total_samples += len(batch_y)
+
+            all_probabilities.extend(
+                probabilities.cpu().numpy().tolist()
+            )
+
+            all_labels.extend(
+                batch_y.cpu().numpy().tolist()
+            )
+
+    average_loss = (
+        total_loss / total_samples
+    )
+
+    return (
+        average_loss,
+        np.asarray(all_labels),
+        np.asarray(all_probabilities)
+    )
+
+
+# ============================================================
+# 9. TRAIN ONE MODEL
+# ============================================================
+
+def train_one_model(
+    task,
+    architecture,
+    data
+):
+
+    set_seed(SEED)
+
+    print("\n" + "-" * 70)
+
+    print(
+        f"TRAINING: {task.upper()} | {architecture}"
+    )
+
+    print("-" * 70)
+
+    X_train = data["X_train"]
+    X_val = data["X_val"]
+
+    y_train = data["y_train"]
+    y_val = data["y_val"]
+
+    train_loader = make_loader(
+        X_train,
+        y_train,
+        shuffle=True
+    )
+
+    val_loader = make_loader(
+        X_val,
+        y_val,
+        shuffle=False
+    )
+
+    # Class imbalance handling.
+
+    negative_count = int(
+        np.sum(y_train == 0)
+    )
+
+    positive_count = int(
+        np.sum(y_train == 1)
+    )
+
+    if positive_count == 0:
+        raise ValueError("Training set has no positive samples.")
+
+    pos_weight = torch.tensor(
+        [negative_count / positive_count],
+        dtype=torch.float32,
+        device=DEVICE
+    )
+
+    criterion = nn.BCEWithLogitsLoss(
+        pos_weight=pos_weight
+    )
+
+    model = KinematicClassifier(
+        architecture=architecture
+    ).to(DEVICE)
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=LEARNING_RATE,
+        weight_decay=WEIGHT_DECAY
+    )
+
+    checkpoint_path = (
+        data["task_model_dir"]
+        / f"{architecture.replace('-', '_')}_best.pt"
+    )
+
+    history = []
+
+    best_val_loss = float("inf")
+    best_epoch = 0
+    epochs_without_improvement = 0
+
+    for epoch in range(1, MAX_EPOCHS + 1):
+
+        model.train()
+
+        running_loss = 0.0
+        sample_count = 0
+
+        for batch_X, batch_y in train_loader:
+
+            batch_X = batch_X.to(DEVICE)
+            batch_y = batch_y.to(DEVICE)
+
+            optimizer.zero_grad()
+
+            logits = model(batch_X)
+
+            loss = criterion(
+                logits,
+                batch_y
+            )
+
+            loss.backward()
+
+            optimizer.step()
+
+            running_loss += (
+                loss.item() * len(batch_y)
+            )
+
+            sample_count += len(batch_y)
+
+        train_loss = (
+            running_loss / sample_count
+        )
+
+        val_loss, val_labels, val_probs = evaluate_loss(
+            model,
+            val_loader,
+            criterion
+        )
+
+        history.append({
+
+            "task": task,
+
+            "architecture": architecture,
+
+            "epoch": epoch,
+
+            "train_loss": train_loss,
+
+            "validation_loss": val_loss
+        })
+
+        print(
+            f"[{task.upper()} | {architecture}] "
+            f"Epoch {epoch:02d}/{MAX_EPOCHS} "
+            f"| Train Loss: {train_loss:.5f} "
+            f"| Val Loss: {val_loss:.5f}"
+        )
+
+        # Save checkpoint with lowest validation loss.
+
+        if val_loss < best_val_loss - 1e-5:
+
+            best_val_loss = val_loss
+            best_epoch = epoch
+
+            epochs_without_improvement = 0
+
+            torch.save(
+                model.state_dict(),
+                checkpoint_path
+            )
+
+        else:
+
+            epochs_without_improvement += 1
+
+        if epochs_without_improvement >= PATIENCE:
+
+            print(
+                f"[EARLY STOPPING] {architecture} "
+                f"stopped at epoch {epoch}."
+            )
+
+            break
+
+    if best_epoch == 0:
+        raise RuntimeError(
+            f"No valid checkpoint generated for "
+            f"{task} / {architecture}."
+        )
+
+    # Reload the best validation-loss checkpoint.
+
+    try:
+
+        state_dict = torch.load(
+            checkpoint_path,
+            map_location=DEVICE,
+            weights_only=True
+        )
+
+    except TypeError:
+
+        state_dict = torch.load(
+            checkpoint_path,
+            map_location=DEVICE
+        )
+
+    model.load_state_dict(state_dict)
+
+    best_val_loss, val_labels, val_probs = evaluate_loss(
+        model,
+        val_loader,
+        criterion
+    )
+
+    validation_metrics, _ = calculate_metrics(
+        val_labels,
+        val_probs
+    )
+
+    validation_metrics.update({
+
+        "task": task,
+
+        "architecture": architecture,
+
+        "best_epoch": best_epoch,
+
+        "best_validation_loss": best_val_loss,
+
+        "checkpoint": str(checkpoint_path)
+    })
+
+    # Save training history.
+
+    history_df = pd.DataFrame(history)
+
+    history_path = (
+        REPORT_DIR
+        / f"{task}_{architecture.replace('-', '_')}_history.csv"
+    )
+
+    history_df.to_csv(
+        history_path,
+        index=False
+    )
+
+    # Save architecture configuration.
+
+    config = {
+
+        "task": task,
+
+        "architecture": architecture,
+
+        "sequence_length": SEQUENCE_LENGTH,
+
+        "input_channels": INPUT_CHANNELS,
+
+        "hidden_size": HIDDEN_SIZE,
+
+        "dropout": DROPOUT,
+
+        "seed": SEED,
+
+        "best_epoch": best_epoch,
+
+        "best_validation_loss": best_val_loss,
+
+        "checkpoint": str(checkpoint_path)
+    }
+
+    with open(
+        data["task_model_dir"]
+        / f"{architecture.replace('-', '_')}_config.json",
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            config,
+            file,
+            indent=4
+        )
+
+    print(
+        f"[COMPLETED] {task.upper()} | {architecture} "
+        f"| Best epoch: {best_epoch} "
+        f"| Validation score: "
+        f"{validation_metrics['weighted_validation_score']:.4f}"
+    )
+
+    return validation_metrics
+
+
+# ============================================================
+# 10. TRAIN ALL SIX ARCHITECTURES FOR ONE TASK
+# ============================================================
+
+def run_task_experiments(task, X, metadata):
+
+    print("\n\n" + "=" * 70)
+
+    print(
+        f"STARTING TASK: {task.upper()}"
+    )
+
+    print("=" * 70)
+
+    data = prepare_task_data(
+        X,
+        metadata,
+        task
+    )
+
+    results = []
+
+    for architecture in ARCHITECTURES:
+
+        result = train_one_model(
+            task,
+            architecture,
+            data
+        )
+
+        results.append(result)
+
+    ranking = pd.DataFrame(results)
+
+    ranking = ranking.sort_values(
+        by=[
+            "weighted_validation_score",
+            "best_validation_loss"
+        ],
+        ascending=[
+            False,
+            True
+        ]
+    ).reset_index(drop=True)
+
+    ranking.insert(
+        0,
+        "validation_rank",
+        np.arange(1, len(ranking) + 1)
+    )
+
+    ranking_path = (
+        REPORT_DIR
+        / f"{task}_validation_ranking.csv"
+    )
+
+    ranking.to_csv(
+        ranking_path,
+        index=False
+    )
+
+    print("\nVALIDATION RANKING:", task.upper())
+
+    print(
+        ranking[
+            [
+                "validation_rank",
+                "architecture",
+                "accuracy",
+                "sensitivity",
+                "specificity",
+                "roc_auc",
+                "f1_score",
+                "weighted_validation_score"
+            ]
+        ].to_string(index=False)
+    )
+
+    selected_row = ranking.iloc[0]
+
+    selected_architecture = (
+        selected_row["architecture"]
+    )
+
+    print(
+        f"\n[SELECTED] {task.upper()}: "
+        f"{selected_architecture}"
+    )
+
+    # Save selected model information.
+
+    selected_info = {
+
+        "task": task,
+
+        "selected_architecture": selected_architecture,
+
+        "selection_method": "Highest weighted validation score",
+
+        "weighted_validation_score": float(
+            selected_row["weighted_validation_score"]
+        ),
+
+        "validation_loss": float(
+            selected_row["best_validation_loss"]
+        ),
+
+        "best_epoch": int(
+            selected_row["best_epoch"]
+        ),
+
+        "selection_threshold": CLASSIFICATION_THRESHOLD,
+
+        "seed": SEED,
+
+        "test_evaluated": False
+    }
+
+    with open(
+        data["task_model_dir"] / "selected_model.json",
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            selected_info,
+            file,
+            indent=4
+        )
+
+    return ranking, selected_architecture, data
+
+
+# ============================================================
+# 11. FINAL TEST EVALUATION
+# ============================================================
+
+def evaluate_selected_model(
+    task,
+    architecture,
+    data
+):
+
+    print("\n" + "=" * 70)
+
+    print(
+        f"FINAL TEST EVALUATION: {task.upper()} | {architecture}"
+    )
+
+    print("=" * 70)
+
+    model = KinematicClassifier(
+        architecture=architecture
+    ).to(DEVICE)
+
+    checkpoint_path = (
+        data["task_model_dir"]
+        / f"{architecture.replace('-', '_')}_best.pt"
+    )
+
+    if not checkpoint_path.exists():
+
+        raise FileNotFoundError(
+            f"Selected checkpoint missing: {checkpoint_path}"
+        )
+
+    try:
+
+        state_dict = torch.load(
+            checkpoint_path,
+            map_location=DEVICE,
+            weights_only=True
+        )
+
+    except TypeError:
+
+        state_dict = torch.load(
+            checkpoint_path,
+            map_location=DEVICE
+        )
+
+    model.load_state_dict(state_dict)
+
+    test_loader = make_loader(
+        data["X_test"],
+        data["y_test"],
+        shuffle=False
+    )
+
+    negative_count = int(
+        np.sum(data["y_train"] == 0)
+    )
+
+    positive_count = int(
+        np.sum(data["y_train"] == 1)
+    )
+
+    criterion = nn.BCEWithLogitsLoss(
+        pos_weight=torch.tensor(
+            [negative_count / positive_count],
+            dtype=torch.float32
+        )
+    )
+
+    test_loss, y_true, probabilities = evaluate_loss(
+        model,
+        test_loader,
+        criterion
+    )
+
+    metrics, predictions = calculate_metrics(
+        y_true,
+        probabilities
+    )
+
+    metrics.update({
+
+        "task": task,
+
+        "selected_architecture": architecture,
+
+        "test_loss": float(test_loss),
+
+        "test_sample_count": len(y_true),
+
+        "evaluation_split": "test"
+    })
+
+    print("\nFINAL TEST RESULTS")
+
+    for key, value in metrics.items():
+
+        print(f"{key}: {value}")
+
+    # Save test metrics.
+
+    test_results_path = (
+        REPORT_DIR
+        / f"{task}_selected_model_test_metrics.csv"
+    )
+
+    pd.DataFrame([metrics]).to_csv(
+        test_results_path,
+        index=False
+    )
+
+    # Save test predictions.
+
+    prediction_df = pd.DataFrame({
+
+        "true_label": y_true.astype(int),
+
+        "predicted_label": predictions.astype(int),
+
+        "predicted_probability": probabilities,
+
+        "threshold": CLASSIFICATION_THRESHOLD
+    })
+
+    prediction_df.to_csv(
+        REPORT_DIR
+        / f"{task}_selected_model_test_predictions.csv",
+        index=False
+    )
+
+    # Confusion matrix.
+
+    cm = confusion_matrix(
+        y_true,
+        predictions,
+        labels=[0, 1]
+    )
+
+    cm_df = pd.DataFrame(
+        cm,
+        index=["Actual_HC", "Actual_PD"],
+        columns=["Predicted_HC", "Predicted_PD"]
+    )
+
+    cm_df.to_csv(
+        REPORT_DIR
+        / f"{task}_test_confusion_matrix.csv"
+    )
+
+    plt.figure(figsize=(6, 5))
+
+    plt.imshow(cm, interpolation="nearest")
+
+    plt.title(
+        f"{task.title()} - Selected Model Confusion Matrix"
+    )
+
+    plt.colorbar()
+
+    plt.xticks(
+        [0, 1],
+        ["HC", "PD"]
+    )
+
+    plt.yticks(
+        [0, 1],
+        ["HC", "PD"]
+    )
+
+    plt.xlabel("Predicted Label")
+    plt.ylabel("Actual Label")
+
+    for i in range(2):
+
+        for j in range(2):
+
+            plt.text(
+                j,
+                i,
+                str(cm[i, j]),
+                ha="center",
+                va="center",
+                color="black"
+            )
+
+    plt.tight_layout()
+
+    plt.savefig(
+        REPORT_DIR
+        / f"{task}_test_confusion_matrix.png",
+        dpi=300
+    )
+
+    plt.close()
+
+    # Calibration plot.
+
+    fraction_positive, mean_probability = calibration_curve(
+        y_true,
+        probabilities,
+        n_bins=min(5, len(y_true)),
+        strategy="quantile"
+    )
+
+    plt.figure(figsize=(6, 5))
+
+    plt.plot(
+        [0, 1],
+        [0, 1],
+        linestyle="--",
+        label="Perfect calibration"
+    )
+
+    plt.plot(
+        mean_probability,
+        fraction_positive,
+        marker="o",
+        label="Selected model"
+    )
+
+    plt.xlabel("Mean Predicted Probability")
+    plt.ylabel("Observed Positive Fraction")
+
+    plt.title(
+        f"{task.title()} - Test Calibration Plot"
+    )
+
+    plt.legend()
+    plt.grid(alpha=0.3)
+
+    plt.tight_layout()
+
+    plt.savefig(
+        REPORT_DIR
+        / f"{task}_test_calibration.png",
+        dpi=300
+    )
+
+    plt.close()
+
+    # Update selected model JSON.
+
+    selected_json_path = (
+        data["task_model_dir"] / "selected_model.json"
+    )
+
+    with open(
+        selected_json_path,
+        "r",
+        encoding="utf-8"
+    ) as file:
+
+        selected_info = json.load(file)
+
+    selected_info["test_evaluated"] = True
+
+    selected_info["test_metrics"] = metrics
+
+    with open(
+        selected_json_path,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            selected_info,
+            file,
+            indent=4
+        )
+
+    print(
+        f"\n[COMPLETED] Final test evaluation: {task.upper()}"
+    )
+
+    return metrics
+
+
+# ============================================================
+# 12. MAIN EXPERIMENT
+# ============================================================
+
+def main():
+
+    experiment_start = datetime.now()
+
+    # Load and validate.
+
+    X, metadata = validate_dataset()
+
+    # Leakage check before training.
+
+    check_participant_leakage(metadata)
+
+    all_validation_rankings = []
+    selected_models = {}
+    selected_test_results = []
+
+    completed_experiments = 0
+
+    # Train independently for each drawing task.
+
+    for task in TASKS:
+
+        ranking, selected_architecture, data = (
+            run_task_experiments(
+                task,
+                X,
+                metadata
+            )
+        )
+
+        all_validation_rankings.append(ranking)
+
+        selected_models[task] = selected_architecture
+
+        completed_experiments += len(ARCHITECTURES)
+
+        print(
+            f"\n[PROGRESS] "
+            f"{completed_experiments}/18 training experiments completed."
+        )
+
+        # Test only the selected model.
+
+        test_metrics = evaluate_selected_model(
+            task,
+            selected_architecture,
+            data
+        )
+
+        selected_test_results.append(test_metrics)
+
+    # ========================================================
+    # 13. COMBINED VALIDATION RESULTS
+    # ========================================================
+
+    combined_ranking = pd.concat(
+        all_validation_rankings,
+        ignore_index=True
+    )
+
+    combined_ranking.to_csv(
+        REPORT_DIR
+        / "combined_three_task_validation_ranking.csv",
+        index=False
+    )
+
+    # ========================================================
+    # 14. FINAL SELECTED MODEL SUMMARY
+    # ========================================================
+
+    summary_rows = []
+
+    for task, architecture in selected_models.items():
+
+        task_ranking = combined_ranking[
+            combined_ranking["task"] == task
+        ]
+
+        selected_row = task_ranking[
+            task_ranking["architecture"] == architecture
+        ].iloc[0]
+
+        summary_rows.append({
+
+            "task": task,
+
+            "selected_architecture": architecture,
+
+            "validation_weighted_score": (
+                selected_row["weighted_validation_score"]
+            ),
+
+            "validation_accuracy": (
+                selected_row["accuracy"]
+            ),
+
+            "validation_sensitivity": (
+                selected_row["sensitivity"]
+            ),
+
+            "validation_specificity": (
+                selected_row["specificity"]
+            ),
+
+            "validation_auc": (
+                selected_row["roc_auc"]
+            ),
+
+            "validation_f1": (
+                selected_row["f1_score"]
+            ),
+
+            "best_epoch": (
+                selected_row["best_epoch"]
+            )
+        })
+
+    summary_df = pd.DataFrame(summary_rows)
+
+    summary_df.to_csv(
+        REPORT_DIR
+        / "final_selected_model_summary.csv",
+        index=False
+    )
+
+    # ========================================================
+    # 15. FINAL TEST SUMMARY
+    # ========================================================
+
+    test_summary = pd.DataFrame(
+        selected_test_results
+    )
+
+    test_summary.to_csv(
+        REPORT_DIR
+        / "three_task_selected_models_test_summary.csv",
+        index=False
+    )
+
+    # ========================================================
+    # 16. EXPERIMENT CONFIGURATION
+    # ========================================================
+
+    experiment_config = {
+
+        "experiment_name": (
+            "NeuroSense Three-Task Deep Learning Comparison"
+        ),
+
+        "experiment_date": experiment_start.isoformat(),
+
+        "random_seed": SEED,
+
+        "device": str(DEVICE),
+
+        "tasks": TASKS,
+
+        "architectures": ARCHITECTURES,
+
+        "total_training_runs": 18,
+
+        "sequence_length": SEQUENCE_LENGTH,
+
+        "input_channels": INPUT_CHANNELS,
+
+        "batch_size": BATCH_SIZE,
+
+        "maximum_epochs": MAX_EPOCHS,
+
+        "early_stopping_patience": PATIENCE,
+
+        "learning_rate": LEARNING_RATE,
+
+        "weight_decay": WEIGHT_DECAY,
+
+        "optimizer": "AdamW",
+
+        "loss": "BCEWithLogitsLoss",
+
+        "threshold": CLASSIFICATION_THRESHOLD,
+
+        "score_weights": SCORE_WEIGHTS,
+
+        "standardization": (
+            "StandardScaler fitted exclusively "
+            "on training sequences per task"
+        ),
+
+        "selection": (
+            "Highest weighted validation score "
+            "among best-validation-loss checkpoints"
+        ),
+
+        "synthetic_data_note": (
+            "Circle and meander synthetic provenance "
+            "is preserved and reported."
+        ),
+
+        "clinical_note": (
+            "Exploratory research only. "
+            "Not a clinically validated diagnostic system."
+        ),
+
+        "selected_models": selected_models
+    }
+
+    with open(
+        REPORT_DIR / "experiment_configuration.json",
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            experiment_config,
+            file,
+            indent=4
+        )
+
+    # ========================================================
+    # 17. FINISH
+    # ========================================================
+
+    elapsed = (
+        datetime.now() - experiment_start
+    ).total_seconds()
+
+    print("\n\n" + "=" * 70)
+
+    print("ALL THREE TASK EXPERIMENTS COMPLETED")
+
+    print("=" * 70)
+
+    print("\nTraining experiments completed:", completed_experiments)
+
+    print("\nSelected models:")
+
+    for task, architecture in selected_models.items():
+
+        print(
+            f"{task.upper()}: {architecture}"
+        )
+
+    print("\nFinal test results:")
+
+    print(
+        test_summary[
+            [
+                "task",
+                "selected_architecture",
+                "accuracy",
+                "sensitivity",
+                "specificity",
+                "roc_auc",
+                "f1_score"
+            ]
+        ].to_string(index=False)
+    )
+
+    print(
+        f"\nTotal elapsed time: {elapsed / 60:.2f} minutes"
+    )
+
+    print("\nReports saved to:")
+    print(REPORT_DIR)
+
+    print("\nModels saved to:")
+    print(MODEL_DIR)
+
+    print("\n[STATUS] EXPERIMENT FINISHED SUCCESSFULLY.")
+
+
+# ============================================================
+# 18. SCRIPT ENTRY POINT
+# ============================================================
+
+if __name__ == "__main__":
+
+    try:
+
+        main()
+
+    except Exception as error:
+
+        print("\n" + "!" * 70)
+
+        print("[EXPERIMENT FAILED]")
+
+        print("Error:", repr(error))
+
+        print(
+            "\nTraining has stopped. "
+            "No failed experiment will be silently skipped."
+        )
+
+        print("!" * 70)
+
+        raise
+
+
+==================================================
+FILE: ml\kinematics\compare_three_task_classical_models.py
+==================================================
+
+from pathlib import Path
+import json
+import warnings
+
+import joblib
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from scipy.stats import beta
+
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.svm import SVC
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.naive_bayes import GaussianNB
+
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    roc_auc_score,
+    brier_score_loss,
+    confusion_matrix,
+)
+
+from sklearn.calibration import calibration_curve
+
+from xgboost import XGBClassifier
+
+warnings.filterwarnings("ignore")
+
+
+# =========================================================
+# 1. CONFIGURATION
+# =========================================================
+
+BASE_DIR = Path(__file__).resolve().parents[2]
+
+KINEMATIC_DIR = BASE_DIR / "ml" / "kinematics"
+
+MANIFEST_FILE = (
+    KINEMATIC_DIR / "splits"
+    / "three_task_dataset_manifest.csv"
+)
+
+AUGMENTED_DIR = (
+    KINEMATIC_DIR / "augmented_spiral_v2"
+)
+
+REPORT_ROOT = (
+    KINEMATIC_DIR / "reports"
+    / "three_task_classical_comparison"
+)
+
+MODEL_ROOT = (
+    BASE_DIR / "ml" / "models"
+    / "three_task_classical_comparison"
+)
+
+TASKS = ["spiral", "circle", "meander"]
+
+RANDOM_STATE = 42
+
+WEIGHTS = {
+    "sensitivity": 0.20,
+    "specificity": 0.20,
+    "balanced_accuracy": 0.15,
+    "roc_auc": 0.15,
+    "f1": 0.10,
+    "brier_score": 0.10,
+    "accuracy": 0.05,
+    "precision": 0.05,
+}
+
+assert abs(sum(WEIGHTS.values()) - 1.0) < 1e-9
+
+
+# =========================================================
+# 2. OUTPUT DIRECTORIES
+# =========================================================
+
+def create_task_directories(task):
+
+    report_dir = REPORT_ROOT / task
+    model_dir = MODEL_ROOT / task
+
+    report_dir.mkdir(parents=True, exist_ok=True)
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    return report_dir, model_dir
+
+
+# =========================================================
+# 3. FEATURE EXTRACTION
+# =========================================================
+
+def safe_stat(values, function, default=0.0):
+
+    values = np.asarray(values, dtype=float)
+    values = values[np.isfinite(values)]
+
+    if len(values) == 0:
+        return default
+
+    return float(function(values))
+
+
+def extract_features(df):
+    """
+    Extract the same 21 statistical trajectory features
+    used in the original Spiral classical comparison.
+    """
+
+    required = ["x", "y", "timestamp_ms"]
+
+    for column in required:
+        if column not in df.columns:
+            raise ValueError(
+                f"Missing required column: {column}"
+            )
+
+    data = df[required].apply(
+        pd.to_numeric,
+        errors="coerce"
+    )
+
+    data = data.replace(
+        [np.inf, -np.inf],
+        np.nan
+    ).dropna()
+
+    if len(data) < 3:
+        raise ValueError(
+            "Trajectory has fewer than 3 valid points."
+        )
+
+    x = data["x"].to_numpy(dtype=float)
+    y = data["y"].to_numpy(dtype=float)
+    t = data["timestamp_ms"].to_numpy(dtype=float)
+
+    # Preserve original trajectory order.
+    dt_ms = np.diff(t)
+    dx = np.diff(x)
+    dy = np.diff(y)
+
+    # Ignore intervals with zero or negative time difference.
+    valid = dt_ms > 0
+
+    valid_dt = dt_ms[valid] / 1000.0
+    valid_dx = dx[valid]
+    valid_dy = dy[valid]
+
+    distance = np.sqrt(
+        valid_dx ** 2 + valid_dy ** 2
+    )
+
+    speed = np.divide(
+        distance,
+        valid_dt,
+        out=np.zeros_like(distance),
+        where=valid_dt > 0
+    )
+
+    # Calculate acceleration.
+    acceleration = np.array([])
+    midpoint_time = np.array([])
+
+    if len(speed) >= 2:
+
+        midpoint_time = (
+            (t[:-1][valid] + t[1:][valid]) / 2.0
+        ) / 1000.0
+
+        midpoint_dt = np.diff(midpoint_time)
+        valid_midpoint = midpoint_dt > 0
+
+        acceleration = (
+            np.diff(speed)[valid_midpoint]
+            / midpoint_dt[valid_midpoint]
+        )
+
+    # Calculate jerk.
+    jerk = np.array([])
+
+    if len(acceleration) >= 2:
+
+        acceleration_time = (
+            midpoint_time[1:][valid_midpoint]
+        )
+
+        jerk_dt = np.diff(acceleration_time)
+        valid_jerk = jerk_dt > 0
+
+        jerk = (
+            np.diff(acceleration)[valid_jerk]
+            / jerk_dt[valid_jerk]
+        )
+
+    total_duration = max(
+        float(np.max(t) - np.min(t)),
+        0.0
+    )
+
+    path_length = float(np.sum(distance))
+
+    direct_distance = float(
+        np.sqrt(
+            (x[-1] - x[0]) ** 2
+            + (y[-1] - y[0]) ** 2
+        )
+    )
+
+    straightness = (
+        direct_distance / path_length
+        if path_length > 0
+        else 0.0
+    )
+
+    duplicate_count = int(
+        np.sum(dt_ms == 0)
+    )
+
+    invalid_interval_count = int(
+        np.sum(dt_ms <= 0)
+    )
+
+    mean_speed = safe_stat(speed, np.mean)
+    std_speed = safe_stat(speed, np.std)
+
+    pause_fraction = (
+        float(np.mean(speed <= 1e-6))
+        if len(speed)
+        else 0.0
+    )
+
+    features = {
+
+        "duration_ms": total_duration,
+        "point_count": len(x),
+        "path_length": path_length,
+        "direct_distance": direct_distance,
+        "straightness": straightness,
+        "mean_speed": mean_speed,
+        "std_speed": std_speed,
+
+        "median_speed": safe_stat(
+            speed, np.median
+        ),
+
+        "p90_speed": safe_stat(
+            speed,
+            lambda a: np.percentile(a, 90)
+        ),
+
+        "speed_cv": (
+            std_speed / mean_speed
+            if mean_speed > 0
+            else 0.0
+        ),
+
+        "mean_acceleration": safe_stat(
+            acceleration, np.mean
+        ),
+
+        "std_acceleration": safe_stat(
+            acceleration, np.std
+        ),
+
+        "mean_abs_acceleration": safe_stat(
+            np.abs(acceleration), np.mean
+        ),
+
+        "mean_jerk": safe_stat(
+            jerk, np.mean
+        ),
+
+        "std_jerk": safe_stat(
+            jerk, np.std
+        ),
+
+        "mean_abs_jerk": safe_stat(
+            np.abs(jerk), np.mean
+        ),
+
+        "max_abs_jerk": safe_stat(
+            np.abs(jerk), np.max
+        ),
+
+        "pause_fraction": pause_fraction,
+
+        "duplicate_timestamp_count": duplicate_count,
+
+        "invalid_interval_count": invalid_interval_count,
+    }
+
+    return features
+
+
+
+# =========================================================
+# 4. LOAD TASK DATA
+# =========================================================
+
+def resolve_file_path(file_path):
+
+    path = Path(str(file_path))
+
+    if not path.is_absolute():
+        path = BASE_DIR / path
+
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Trajectory file not found: {path}"
+        )
+
+    return path
+
+
+def load_task_records(task_manifest):
+
+    records = []
+
+    for _, row in task_manifest.iterrows():
+
+        file_path = resolve_file_path(
+            row["file_path"]
+        )
+
+        df = pd.read_csv(file_path)
+
+        features = extract_features(df)
+
+        records.append({
+
+            "participant_id": str(row["participant_id"]),
+
+            "label": str(row["label"]).upper(),
+
+            "split": str(row["split"]).lower(),
+
+            "features": features,
+
+            "file_path": str(file_path),
+
+            "data_origin": str(row["data_origin"]),
+        })
+
+    return records
+
+
+# =========================================================
+# 5. LOAD SPIRAL TRAINING AUGMENTATIONS
+# =========================================================
+
+def load_spiral_augmentations(task_manifest):
+
+    records = []
+
+    if not AUGMENTED_DIR.exists():
+        print("[WARNING] Spiral augmentation directory missing.")
+        return records
+
+    train_ids = set(
+        task_manifest.loc[
+            task_manifest["split"].astype(str).str.lower()
+            == "train",
+            "participant_id"
+        ].astype(str)
+    )
+
+    for file in sorted(AUGMENTED_DIR.glob("*.csv")):
+
+        df = pd.read_csv(file)
+
+        required = [
+            "augmentation_parent_id",
+            "augmentation_split",
+            "label",
+        ]
+
+        if not all(
+            column in df.columns
+            for column in required
+        ):
+            print(
+                f"[SKIP] Missing augmentation metadata: {file.name}"
+            )
+            continue
+
+        parent_id = str(
+            df["augmentation_parent_id"].iloc[0]
+        )
+
+        augmentation_split = str(
+            df["augmentation_split"].iloc[0]
+        ).lower()
+
+        if (
+            parent_id not in train_ids
+            or augmentation_split != "train"
+        ):
+            continue
+
+        label = str(
+            df["label"].iloc[0]
+        ).upper()
+
+        parent_rows = task_manifest[
+            task_manifest["participant_id"].astype(str)
+            == parent_id
+        ]
+
+        if parent_rows.empty:
+            continue
+
+        expected_label = str(
+            parent_rows["label"].iloc[0]
+        ).upper()
+
+        if label != expected_label:
+            raise ValueError(
+                f"Augmentation label mismatch: {file.name}"
+            )
+
+        features = extract_features(df)
+
+        records.append({
+
+            "participant_id": parent_id,
+
+            "label": label,
+
+            "split": "train",
+
+            "features": features,
+
+            "file_path": str(file),
+
+            "data_origin": "spiral_training_augmentation",
+        })
+
+    return records
+
+
+# =========================================================
+# 6. PREPARE FEATURE ARRAYS
+# =========================================================
+
+def prepare_arrays(records, feature_columns):
+
+    X = pd.DataFrame(
+        [
+            record["features"]
+            for record in records
+        ],
+        columns=feature_columns
+    )
+
+    labels = [
+        record["label"]
+        for record in records
+    ]
+
+    unexpected = set(labels) - {"HC", "PD"}
+
+    if unexpected:
+        raise ValueError(
+            f"Unexpected labels: {unexpected}"
+        )
+
+    y = np.array(
+        [1 if label == "PD" else 0 for label in labels],
+        dtype=int
+    )
+
+    return X, y
+
+
+# =========================================================
+# 7. BUILD SIX CLASSICAL MODELS
+# =========================================================
+
+def build_classical_models():
+
+    return {
+
+        "Random Forest": RandomForestClassifier(
+            n_estimators=400,
+            max_depth=5,
+            min_samples_leaf=2,
+            class_weight="balanced",
+            random_state=RANDOM_STATE,
+            n_jobs=1,
+        ),
+
+        "SVM": SVC(
+            kernel="rbf",
+            C=1,
+            probability=True,
+            class_weight="balanced",
+            random_state=RANDOM_STATE,
+        ),
+
+        "KNN": KNeighborsClassifier(
+            n_neighbors=5,
+            weights="distance",
+            n_jobs=1,
+        ),
+
+        "Decision Tree": DecisionTreeClassifier(
+            max_depth=4,
+            min_samples_leaf=3,
+            class_weight="balanced",
+            random_state=RANDOM_STATE,
+        ),
+
+        "Naive Bayes": GaussianNB(),
+
+        "XGBoost": XGBClassifier(
+            n_estimators=200,
+            max_depth=2,
+            learning_rate=0.03,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            reg_lambda=2,
+            eval_metric="logloss",
+            random_state=RANDOM_STATE,
+            n_jobs=1,
+        ),
+    }
+
+
+# =========================================================
+# 8. CONFIDENCE INTERVALS
+# =========================================================
+
+def binomial_ci(successes, total, confidence=0.95):
+
+    if total == 0:
+        return [None, None]
+
+    alpha = 1.0 - confidence
+
+    lower = (
+        0.0
+        if successes == 0
+        else beta.ppf(
+            alpha / 2,
+            successes,
+            total - successes + 1
+        )
+    )
+
+    upper = (
+        1.0
+        if successes == total
+        else beta.ppf(
+            1 - alpha / 2,
+            successes + 1,
+            total - successes
+        )
+    )
+
+    return [float(lower), float(upper)]
+
+
+# =========================================================
+# 9. MODEL EVALUATION
+# =========================================================
+
+def evaluate_model(
+    model,
+    X,
+    y,
+    split_name,
+    model_name,
+    report_dir
+):
+
+    probabilities = model.predict_proba(X)[:, 1]
+
+    predictions = (
+        probabilities >= 0.5
+    ).astype(int)
+
+    tn, fp, fn, tp = confusion_matrix(
+        y,
+        predictions,
+        labels=[0, 1]
+    ).ravel()
+
+    accuracy = accuracy_score(y, predictions)
+
+    sensitivity = recall_score(
+        y,
+        predictions,
+        zero_division=0
+    )
+
+    specificity = (
+        tn / (tn + fp)
+        if (tn + fp)
+        else 0.0
+    )
+
+    precision = precision_score(
+        y,
+        predictions,
+        zero_division=0
+    )
+
+    f1 = f1_score(
+        y,
+        predictions,
+        zero_division=0
+    )
+
+    balanced_acc = balanced_accuracy_score(
+        y,
+        predictions
+    )
+
+    auc = (
+        roc_auc_score(y, probabilities)
+        if len(np.unique(y)) == 2
+        else np.nan
+    )
+
+    brier = brier_score_loss(
+        y,
+        probabilities
+    )
+
+    accuracy_ci = binomial_ci(
+        tp + tn,
+        len(y)
+    )
+
+    sensitivity_ci = binomial_ci(
+        tp,
+        tp + fn
+    )
+
+    specificity_ci = binomial_ci(
+        tn,
+        tn + fp
+    )
+
+    result = {
+
+        "model": model_name,
+
+        "split": split_name,
+
+        "accuracy": float(accuracy),
+
+        "sensitivity": float(sensitivity),
+
+        "specificity": float(specificity),
+
+        "precision": float(precision),
+
+        "f1": float(f1),
+
+        "balanced_accuracy": float(balanced_acc),
+
+        "roc_auc": (
+            float(auc)
+            if np.isfinite(auc)
+            else None
+        ),
+
+        "brier_score": float(brier),
+
+        "tn": int(tn),
+
+        "fp": int(fp),
+
+        "fn": int(fn),
+
+        "tp": int(tp),
+
+        "accuracy_ci_lower": accuracy_ci[0],
+
+        "accuracy_ci_upper": accuracy_ci[1],
+
+        "sensitivity_ci_lower": sensitivity_ci[0],
+
+        "sensitivity_ci_upper": sensitivity_ci[1],
+
+        "specificity_ci_lower": specificity_ci[0],
+
+        "specificity_ci_upper": specificity_ci[1],
+    }
+
+    # Confusion matrix
+    matrix = pd.DataFrame(
+        [[tn, fp], [fn, tp]],
+        index=["Actual HC", "Actual PD"],
+        columns=["Predicted HC", "Predicted PD"]
+    )
+
+    safe_name = model_name.replace(" ", "_")
+
+    matrix.to_csv(
+        report_dir
+        / f"{safe_name}_{split_name}_confusion_matrix.csv"
+    )
+
+    # Calibration curve
+    n_bins = min(
+        3,
+        max(2, len(y) // 3)
+    )
+
+    fraction_positive, mean_predicted = calibration_curve(
+        y,
+        probabilities,
+        n_bins=n_bins,
+        strategy="uniform"
+    )
+
+    plt.figure(figsize=(6, 5))
+
+    plt.plot(
+        mean_predicted,
+        fraction_positive,
+        marker="o",
+        label=model_name
+    )
+
+    plt.plot(
+        [0, 1],
+        [0, 1],
+        linestyle="--",
+        label="Perfect calibration"
+    )
+
+    plt.xlabel("Mean predicted probability")
+    plt.ylabel("Observed fraction of PD participants")
+    plt.title(
+        f"{model_name} - {split_name} calibration"
+    )
+
+    plt.legend()
+    plt.tight_layout()
+
+    plt.savefig(
+        report_dir
+        / f"{safe_name}_{split_name}_calibration.png",
+        dpi=150
+    )
+
+    plt.close()
+
+    return result
+
+
+# =========================================================
+# 10. WEIGHTED VALIDATION SCORING
+# =========================================================
+
+def calculate_weighted_score(results_df):
+
+    results_df = results_df.copy()
+
+    results_df["roc_auc"] = pd.to_numeric(
+        results_df["roc_auc"],
+        errors="coerce"
+    ).fillna(0)
+
+    results_df["brier_score_score"] = (
+        1.0 - results_df["brier_score"]
+    )
+
+    results_df["weighted_score"] = (
+
+        results_df["sensitivity"]
+        * WEIGHTS["sensitivity"]
+
+        + results_df["specificity"]
+        * WEIGHTS["specificity"]
+
+        + results_df["balanced_accuracy"]
+        * WEIGHTS["balanced_accuracy"]
+
+        + results_df["roc_auc"]
+        * WEIGHTS["roc_auc"]
+
+        + results_df["f1"]
+        * WEIGHTS["f1"]
+
+        + results_df["brier_score_score"]
+        * WEIGHTS["brier_score"]
+
+        + results_df["accuracy"]
+        * WEIGHTS["accuracy"]
+
+        + results_df["precision"]
+        * WEIGHTS["precision"]
+    )
+
+    results_df["weighted_score_percentage"] = (
+        results_df["weighted_score"] * 100
+    )
+
+    return results_df
+
+
+# =========================================================
+# 11. RUN COMPARISON FOR ONE TASK
+# =========================================================
+
+def run_task_comparison(task, full_manifest):
+
+    print("\n" + "=" * 65)
+    print(f"STARTING {task.upper()} CLASSICAL COMPARISON")
+    print("=" * 65)
+
+    report_dir, model_dir = create_task_directories(task)
+
+    task_manifest = full_manifest[
+        full_manifest["task"].astype(str).str.lower()
+        == task
+    ].copy()
+
+    if len(task_manifest) != 58:
+        raise ValueError(
+            f"{task}: Expected 58 trajectories, "
+            f"found {len(task_manifest)}"
+        )
+
+    if task_manifest["participant_id"].nunique() != 58:
+        raise ValueError(
+            f"{task}: Expected 58 unique participants."
+        )
+
+    records = load_task_records(task_manifest)
+
+    train_real = [
+        r for r in records
+        if r["split"] == "train"
+    ]
+
+    validation_records = [
+        r for r in records
+        if r["split"] in ["validation", "val"]
+    ]
+
+    test_records = [
+        r for r in records
+        if r["split"] == "test"
+    ]
+
+    if (
+        len(train_real) != 41
+        or len(validation_records) != 8
+        or len(test_records) != 9
+    ):
+        raise ValueError(
+            f"{task}: Unexpected split counts. "
+            f"Train={len(train_real)}, "
+            f"Validation={len(validation_records)}, "
+            f"Test={len(test_records)}"
+        )
+
+    # Augmentations are used only for Spiral.
+    augmented_records = []
+
+    if task == "spiral":
+
+        augmented_records = load_spiral_augmentations(
+            task_manifest
+        )
+
+    train_records = train_real + augmented_records
+
+    feature_columns = list(
+        train_real[0]["features"].keys()
+    )
+
+    X_train, y_train = prepare_arrays(
+        train_records,
+        feature_columns
+    )
+
+    X_val, y_val = prepare_arrays(
+        validation_records,
+        feature_columns
+    )
+
+    X_test, y_test = prepare_arrays(
+        test_records,
+        feature_columns
+    )
+
+    print("\nDATA SUMMARY")
+
+    print(f"Task: {task}")
+
+    print(f"Real training participants: {len(train_real)}")
+
+    print(f"Training augmentations: {len(augmented_records)}")
+
+    print(f"Total training samples: {len(train_records)}")
+
+    print(f"Validation participants: {len(validation_records)}")
+
+    print(f"Test participants: {len(test_records)}")
+
+    print(f"Number of features: {len(feature_columns)}")
+
+    print("\nTraining labels:")
+    print(pd.Series(y_train).value_counts().to_dict())
+
+    print("\nValidation labels:")
+    print(pd.Series(y_val).value_counts().to_dict())
+
+    print("\nTest labels:")
+    print(pd.Series(y_test).value_counts().to_dict())
+
+    # -----------------------------------------------------
+    # TRAIN AND VALIDATE SIX MODELS
+    # -----------------------------------------------------
+
+    models = build_classical_models()
+
+    validation_results = []
+    trained_models = {}
+
+    for model_name, classifier in models.items():
+
+        print("\n" + "-" * 55)
+        print(f"TRAINING: {task.upper()} - {model_name}")
+        print("-" * 55)
+
+        pipeline = Pipeline([
+
+            (
+                "imputer",
+                SimpleImputer(strategy="median")
+            ),
+
+            (
+                "scaler",
+                StandardScaler()
+            ),
+
+            (
+                "classifier",
+                classifier
+            ),
+        ])
+
+        pipeline.fit(X_train, y_train)
+
+        trained_models[model_name] = pipeline
+
+        validation_result = evaluate_model(
+            pipeline,
+            X_val,
+            y_val,
+            "validation",
+            model_name,
+            report_dir
+        )
+
+        validation_results.append(validation_result)
+
+        print(
+            f"Validation accuracy: "
+            f"{validation_result['accuracy']:.3f}"
+        )
+
+        print(
+            f"Balanced accuracy: "
+            f"{validation_result['balanced_accuracy']:.3f}"
+        )
+
+        print(
+            f"Sensitivity: "
+            f"{validation_result['sensitivity']:.3f}"
+        )
+
+        print(
+            f"Specificity: "
+            f"{validation_result['specificity']:.3f}"
+        )
+
+        print(
+            f"ROC-AUC: "
+            f"{validation_result['roc_auc']}"
+        )
+
+        print(
+            f"Brier score: "
+            f"{validation_result['brier_score']:.3f}"
+        )
+
+    # -----------------------------------------------------
+    # RANK MODELS USING VALIDATION ONLY
+    # -----------------------------------------------------
+
+    results_df = pd.DataFrame(validation_results)
+
+    results_df = calculate_weighted_score(
+        results_df
+    )
+
+    results_df = results_df.sort_values(
+        by=[
+            "weighted_score",
+            "balanced_accuracy",
+            "brier_score"
+        ],
+        ascending=[False, False, True]
+    ).reset_index(drop=True)
+
+    results_df.insert(
+        0,
+        "validation_rank",
+        range(1, len(results_df) + 1)
+    )
+
+    results_df.to_csv(
+        report_dir
+        / "classical_model_comparison_results.csv",
+        index=False
+    )
+
+    print("\n" + "=" * 65)
+    print(f"{task.upper()} VALIDATION MODEL RANKING")
+    print("=" * 65)
+
+    print(
+        results_df[
+            [
+                "validation_rank",
+                "model",
+                "accuracy",
+                "sensitivity",
+                "specificity",
+                "balanced_accuracy",
+                "roc_auc",
+                "brier_score",
+                "weighted_score_percentage",
+            ]
+        ].to_string(index=False)
+    )
+
+    # -----------------------------------------------------
+    # SELECT VALIDATION WINNER
+    # -----------------------------------------------------
+
+    winner = results_df.iloc[0]
+
+    best_name = str(winner["model"])
+
+    best_score = float(winner["weighted_score"])
+
+    best_model = trained_models[best_name]
+
+    print("\n" + "=" * 65)
+    print(f"{task.upper()} SELECTED MODEL: {best_name}")
+    print(f"WEIGHTED VALIDATION SCORE: {best_score * 100:.2f}/100")
+    print("=" * 65)
+
+    # Save winner.
+    joblib.dump(
+        best_model,
+        model_dir / "selected_model.joblib"
+    )
+
+    # Save feature names.
+    with open(
+        model_dir / "feature_columns.json",
+        "w"
+    ) as file:
+
+        json.dump(
+            feature_columns,
+            file,
+            indent=4
+        )
+
+    selection = {
+
+        "task": task,
+
+        "selected_model": best_name,
+
+        "model_type": "Classical ML",
+
+        "weighted_score": best_score,
+
+        "weighted_score_percentage": best_score * 100,
+
+        "selection_rule": (
+            "Highest weighted validation score across six "
+            "classical models. Tie-breakers: higher balanced "
+            "accuracy, then lower Brier score."
+        ),
+
+        "weights": WEIGHTS,
+
+        "feature_columns": feature_columns,
+
+        "training_participants": len(train_real),
+
+        "training_augmentations": len(augmented_records),
+
+        "validation_participants": len(validation_records),
+
+        "test_participants": len(test_records),
+
+        "circle_and_meander_are_synthetic": (
+            task in ["circle", "meander"]
+        ),
+
+        "clinical_validity_established": False,
+    }
+
+    with open(
+        report_dir / "selected_model.json",
+        "w"
+    ) as file:
+
+        json.dump(
+            selection,
+            file,
+            indent=4
+        )
+
+    # -----------------------------------------------------
+    # FINAL TEST EVALUATION OF SELECTED MODEL ONLY
+    # -----------------------------------------------------
+
+    print(
+        f"\n[{task.upper()}] Evaluating selected model on test data..."
+    )
+
+    test_result = evaluate_model(
+        best_model,
+        X_test,
+        y_test,
+        "test",
+        best_name,
+        report_dir
+    )
+
+    test_result["selected_model"] = best_name
+
+    with open(
+        report_dir / "selected_model_test_metrics.json",
+        "w"
+    ) as file:
+
+        json.dump(
+            test_result,
+            file,
+            indent=4
+        )
+
+    print("\nSELECTED MODEL TEST RESULTS")
+
+    for metric in [
+        "accuracy",
+        "sensitivity",
+        "specificity",
+        "precision",
+        "f1",
+        "balanced_accuracy",
+        "roc_auc",
+        "brier_score",
+    ]:
+
+        print(
+            f"{metric}: {test_result.get(metric)}"
+        )
+
+    print("\nTest confusion matrix:")
+
+    print(
+        f"TN: {test_result['tn']} | "
+        f"FP: {test_result['fp']}"
+    )
+
+    print(
+        f"FN: {test_result['fn']} | "
+        f"TP: {test_result['tp']}"
+    )
+
+    print(f"\nReports saved: {report_dir}")
+    print(f"Model saved: {model_dir}")
+
+    return {
+
+        "task": task,
+
+        "selected_model": best_name,
+
+        "weighted_validation_score": best_score,
+
+        "test_accuracy": test_result["accuracy"],
+
+        "test_sensitivity": test_result["sensitivity"],
+
+        "test_specificity": test_result["specificity"],
+
+        "test_balanced_accuracy": (
+            test_result["balanced_accuracy"]
+        ),
+
+        "test_roc_auc": test_result["roc_auc"],
+
+        "test_brier_score": test_result["brier_score"],
+    }
+
+
+# =========================================================
+# 12. MAIN
+# =========================================================
+
+def main():
+
+    print("\nTHREE-TASK CLASSICAL MODEL COMPARISON")
+
+    print("Tasks: Spiral, Circle and Meander")
+
+    print("Models: Random Forest, SVM, KNN, Decision Tree,")
+    print("        Naive Bayes and XGBoost")
+
+    if not MANIFEST_FILE.exists():
+        raise FileNotFoundError(
+            f"Three-task manifest not found: {MANIFEST_FILE}"
+        )
+
+    manifest = pd.read_csv(MANIFEST_FILE)
+
+    required_columns = {
+        "participant_id",
+        "label",
+        "split",
+        "task",
+        "file_path",
+        "data_origin",
+        "file_exists",
+    }
+
+    missing = required_columns - set(manifest.columns)
+
+    if missing:
+        raise ValueError(
+            f"Manifest missing columns: {sorted(missing)}"
+        )
+
+    manifest["participant_id"] = (
+        manifest["participant_id"].astype(str)
+    )
+
+    manifest["task"] = (
+        manifest["task"].astype(str).str.lower()
+    )
+
+    manifest["split"] = (
+        manifest["split"].astype(str).str.lower()
+    )
+
+    if not manifest["file_exists"].astype(bool).all():
+        raise ValueError(
+            "Some files are marked as missing in the manifest."
+        )
+
+    summaries = []
+
+    for task in TASKS:
+
+        summary = run_task_comparison(
+            task,
+            manifest
+        )
+
+        summaries.append(summary)
+
+    # Save overall summary.
+    summary_df = pd.DataFrame(summaries)
+
+    REPORT_ROOT.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    summary_df.to_csv(
+        REPORT_ROOT / "three_task_classical_summary.csv",
+        index=False
+    )
+
+    print("\n" + "=" * 65)
+    print("THREE-TASK CLASSICAL COMPARISON COMPLETED")
+    print("=" * 65)
+
+    print(summary_df.to_string(index=False))
+
+    print(f"\nAll reports: {REPORT_ROOT}")
+    print(f"All models: {MODEL_ROOT}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+==================================================
+FILE: ml\train_voice.py
+==================================================
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import joblib
+import numpy as np
+
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.ensemble import (
+    ExtraTreesClassifier,
+    GradientBoostingClassifier,
+    RandomForestClassifier,
+)
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
+from sklearn.model_selection import (
+    GridSearchCV,
+    StratifiedKFold,
+    train_test_split,
+)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+
+from .voice_features import (
+    AUDIO_EXTENSIONS,
+    FEATURE_COUNT,
+    SAMPLE_RATE,
+    extract_features,
+)
+
+
+CLASS_ORDER = ["healthy", "parkinson"]
+
+
+# ============================================================
+# DATASET HELPERS
+# ============================================================
+
+def find_voice_dataset(dataset_root: Path):
+    """
+    Find healthy and parkinson voice recordings.
+
+    Expected structure:
+
+        datasets/
+            voice/
+                healthy/
+                    ...
+                parkinson/
+                    ...
+    """
+
+    possible_roots = [
+        dataset_root / "voice",
+        dataset_root,
+    ]
+
+    for root in possible_roots:
+        healthy_dir = root / "healthy"
+        parkinson_dir = root / "parkinson"
+
+        if healthy_dir.exists() and parkinson_dir.exists():
+            return healthy_dir, parkinson_dir
+
+    raise FileNotFoundError(
+        "Voice dataset not found.\n"
+        "Expected:\n"
+        f"  {dataset_root / 'voice' / 'healthy'}\n"
+        f"  {dataset_root / 'voice' / 'parkinson'}"
+    )
+
+
+def collect_audio_files(directory: Path):
+    """Collect supported audio files recursively."""
+
+    files = []
+
+    for path in directory.rglob("*"):
+        if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS:
+            files.append(path)
+
+    return sorted(files)
+
+
+def load_dataset(dataset_root: Path):
+    """
+    Load voice dataset paths and labels.
+
+    Label:
+        healthy   -> 0
+        parkinson -> 1
+    """
+
+    healthy_dir, parkinson_dir = find_voice_dataset(dataset_root)
+
+    healthy_files = collect_audio_files(healthy_dir)
+    parkinson_files = collect_audio_files(parkinson_dir)
+
+    if not healthy_files:
+        raise RuntimeError(
+            f"No healthy audio files found in {healthy_dir}"
+        )
+
+    if not parkinson_files:
+        raise RuntimeError(
+            f"No parkinson audio files found in {parkinson_dir}"
+        )
+
+    paths = healthy_files + parkinson_files
+    labels = (
+        [0] * len(healthy_files)
+        + [1] * len(parkinson_files)
+    )
+
+    print(f"Healthy recordings: {len(healthy_files)}")
+    print(f"Parkinson recordings: {len(parkinson_files)}")
+    print(f"Total recordings: {len(paths)}")
+
+    return paths, np.asarray(labels, dtype=np.int64)
+
+
+# ============================================================
+# FEATURE EXTRACTION
+# ============================================================
+
+def build_feature_matrix(paths):
+    """
+    Extract the same voice features used by the deployed model.
+
+    Feature extraction itself is implemented in voice_features.py.
+    """
+
+    features = []
+    valid_paths = []
+
+    total = len(paths)
+
+    for index, path in enumerate(paths, start=1):
+
+        print(
+            f"[FEATURES] {index}/{total}: {path.name}",
+            flush=True,
+        )
+
+        try:
+            vector = extract_features(path)
+
+            vector = np.asarray(vector, dtype=np.float32)
+
+            if vector.shape[0] != FEATURE_COUNT:
+                raise ValueError(
+                    f"Expected {FEATURE_COUNT} features, "
+                    f"got {vector.shape[0]}"
+                )
+
+            features.append(vector)
+            valid_paths.append(path)
+
+        except Exception as exc:
+            print(
+                f"[WARNING] Failed to extract features from "
+                f"{path}: {exc}",
+                flush=True,
+            )
+
+    if not features:
+        raise RuntimeError(
+            "No valid audio samples were available after "
+            "feature extraction."
+        )
+
+    X = np.vstack(features)
+
+    print(
+        f"[FEATURES] Final feature matrix shape: {X.shape}",
+        flush=True,
+    )
+
+    return X, valid_paths
+
+
+# ============================================================
+# MODEL CANDIDATES
+# ============================================================
+
+def build_model_candidates(random_state: int = 42):
+    """
+    Create candidate ML pipelines and parameter grids.
+    """
+
+    models = {}
+
+    # --------------------------------------------------------
+    # Logistic Regression
+    # --------------------------------------------------------
+
+    models["logistic_regression"] = (
+        Pipeline(
+            [
+                (
+                    "scaler",
+                    StandardScaler(),
+                ),
+                (
+                    "classifier",
+                    LogisticRegression(
+                        max_iter=3000,
+                        random_state=random_state,
+                    ),
+                ),
+            ]
+        ),
+        {
+            "classifier__C": [
+                0.01,
+                0.1,
+                1.0,
+                10.0,
+                100.0,
+            ],
+        },
+    )
+
+    # --------------------------------------------------------
+    # RBF SVM
+    # --------------------------------------------------------
+
+    models["rbf_svm"] = (
+        Pipeline(
+            [
+                (
+                    "scaler",
+                    StandardScaler(),
+                ),
+                (
+                    "classifier",
+                    SVC(
+                        kernel="rbf",
+                        probability=True,
+                        random_state=random_state,
+                    ),
+                ),
+            ]
+        ),
+        {
+            "classifier__C": [
+                0.1,
+                1.0,
+                10.0,
+                100.0,
+            ],
+            "classifier__gamma": [
+                "scale",
+                "auto",
+                0.001,
+                0.01,
+                0.1,
+            ],
+        },
+    )
+
+    # --------------------------------------------------------
+    # Linear SVM
+    # --------------------------------------------------------
+
+    models["linear_svm"] = (
+        Pipeline(
+            [
+                (
+                    "scaler",
+                    StandardScaler(),
+                ),
+                (
+                    "classifier",
+                    SVC(
+                        kernel="linear",
+                        probability=True,
+                        random_state=random_state,
+                    ),
+                ),
+            ]
+        ),
+        {
+            "classifier__C": [
+                0.01,
+                0.1,
+                1.0,
+                10.0,
+                100.0,
+            ],
+        },
+    )
+
+    # --------------------------------------------------------
+    # Random Forest
+    # --------------------------------------------------------
+
+    models["random_forest"] = (
+        Pipeline(
+            [
+                (
+                    "classifier",
+                    RandomForestClassifier(
+                        random_state=random_state,
+                        n_jobs=-1,
+                    ),
+                ),
+            ]
+        ),
+        {
+            "classifier__n_estimators": [
+                100,
+                200,
+                300,
+            ],
+            "classifier__max_depth": [
+                None,
+                5,
+                10,
+                20,
+            ],
+            "classifier__min_samples_split": [
+                2,
+                5,
+                10,
+            ],
+        },
+    )
+
+    # --------------------------------------------------------
+    # Extra Trees
+    # --------------------------------------------------------
+
+    models["extra_trees"] = (
+        Pipeline(
+            [
+                (
+                    "classifier",
+                    ExtraTreesClassifier(
+                        random_state=random_state,
+                        n_jobs=-1,
+                    ),
+                ),
+            ]
+        ),
+        {
+            "classifier__n_estimators": [
+                100,
+                200,
+                300,
+            ],
+            "classifier__max_depth": [
+                None,
+                5,
+                10,
+                20,
+            ],
+            "classifier__min_samples_split": [
+                2,
+                5,
+                10,
+            ],
+        },
+    )
+
+    # --------------------------------------------------------
+    # Gradient Boosting
+    # --------------------------------------------------------
+
+    models["gradient_boosting"] = (
+        Pipeline(
+            [
+                (
+                    "classifier",
+                    GradientBoostingClassifier(
+                        random_state=random_state,
+                    ),
+                ),
+            ]
+        ),
+        {
+            "classifier__n_estimators": [
+                50,
+                100,
+                200,
+            ],
+            "classifier__learning_rate": [
+                0.01,
+                0.05,
+                0.1,
+            ],
+            "classifier__max_depth": [
+                1,
+                2,
+                3,
+            ],
+        },
+    )
+
+    return models
+
+
+# ============================================================
+# MODEL EVALUATION
+# ============================================================
+
+def evaluate_model(model, X_test, y_test, model_name):
+    """Evaluate a trained classifier."""
+
+    predictions = model.predict(X_test)
+
+    accuracy = accuracy_score(
+        y_test,
+        predictions,
+    )
+
+    precision = precision_score(
+        y_test,
+        predictions,
+        zero_division=0,
+    )
+
+    recall = recall_score(
+        y_test,
+        predictions,
+        zero_division=0,
+    )
+
+    f1 = f1_score(
+        y_test,
+        predictions,
+        zero_division=0,
+    )
+
+    try:
+        probabilities = model.predict_proba(X_test)[:, 1]
+
+        roc_auc = roc_auc_score(
+            y_test,
+            probabilities,
+        )
+
+    except Exception:
+        probabilities = None
+        roc_auc = float("nan")
+
+    cm = confusion_matrix(
+        y_test,
+        predictions,
+    )
+
+    print()
+    print("=" * 70)
+    print(f"MODEL: {model_name}")
+    print("=" * 70)
+
+    print(f"Accuracy : {accuracy:.4f}")
+    print(f"Precision: {precision:.4f}")
+    print(f"Recall   : {recall:.4f}")
+    print(f"F1 Score : {f1:.4f}")
+
+    if np.isfinite(roc_auc):
+        print(f"ROC-AUC  : {roc_auc:.4f}")
+
+    print()
+    print("Confusion Matrix:")
+    print(cm)
+
+    print()
+    print("Classification Report:")
+    print(
+        classification_report(
+            y_test,
+            predictions,
+            target_names=CLASS_ORDER,
+            zero_division=0,
+        )
+    )
+
+    return {
+        "model": model_name,
+        "accuracy": float(accuracy),
+        "precision": float(precision),
+        "recall": float(recall),
+        "f1": float(f1),
+        "roc_auc": (
+            float(roc_auc)
+            if np.isfinite(roc_auc)
+            else None
+        ),
+        "confusion_matrix": cm.tolist(),
+    }
+
+
+# ============================================================
+# TRAINING
+# ============================================================
+
+def train(
+    dataset_root: Path,
+    output_dir: Path,
+    test_size: float = 0.20,
+    validation_size: float = 0.20,
+    random_state: int = 42,
+):
+    """
+    Complete voice-model training pipeline.
+    """
+
+    print("=" * 70)
+    print("NEUROSENSE VOICE MODEL TRAINING")
+    print("=" * 70)
+
+    print()
+    print(f"Dataset root : {dataset_root}")
+    print(f"Output dir   : {output_dir}")
+    print(f"Feature count: {FEATURE_COUNT}")
+    print(f"Sample rate  : {SAMPLE_RATE}")
+
+    # --------------------------------------------------------
+    # 1. Load dataset
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print("STEP 1: LOADING DATASET")
+    print("=" * 70)
+
+    paths, labels = load_dataset(
+        dataset_root
+    )
+
+    # --------------------------------------------------------
+    # 2. Extract features
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print("STEP 2: EXTRACTING FEATURES")
+    print("=" * 70)
+
+    X, valid_paths = build_feature_matrix(
+        paths
+    )
+
+    # Keep labels aligned with successfully processed files.
+    valid_path_set = {
+        str(path): index
+        for index, path in enumerate(paths)
+    }
+
+    valid_indices = [
+        valid_path_set[str(path)]
+        for path in valid_paths
+    ]
+
+    y = labels[valid_indices]
+
+    print()
+    print(f"X shape: {X.shape}")
+    print(f"y shape: {y.shape}")
+
+    if X.shape[1] != FEATURE_COUNT:
+        raise ValueError(
+            f"Feature dimension mismatch. "
+            f"Expected {FEATURE_COUNT}, got {X.shape[1]}"
+        )
+
+    # --------------------------------------------------------
+    # 3. Train/test split
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print("STEP 3: TRAIN / TEST SPLIT")
+    print("=" * 70)
+
+    X_train_full, X_test, y_train_full, y_test = train_test_split(
+        X,
+        y,
+        test_size=test_size,
+        stratify=y,
+        random_state=random_state,
+    )
+
+    print(
+        f"Training samples: {len(X_train_full)}"
+    )
+
+    print(
+        f"Test samples    : {len(X_test)}"
+    )
+
+    # --------------------------------------------------------
+    # 4. Train/validation split
+    # --------------------------------------------------------
+
+    # validation_size is relative to the original training
+    # portion so that the final split remains stratified.
+
+    X_train, X_val, y_train, y_val = train_test_split(
+        X_train_full,
+        y_train_full,
+        test_size=validation_size,
+        stratify=y_train_full,
+        random_state=random_state,
+    )
+
+    print(
+        f"Training samples  : {len(X_train)}"
+    )
+
+    print(
+        f"Validation samples: {len(X_val)}"
+    )
+
+    print(
+        f"Test samples      : {len(X_test)}"
+    )
+
+    # --------------------------------------------------------
+    # 5. Candidate models
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print("STEP 4: MODEL BENCHMARKING")
+    print("=" * 70)
+
+    candidates = build_model_candidates(
+        random_state=random_state
+    )
+
+    cv = StratifiedKFold(
+        n_splits=5,
+        shuffle=True,
+        random_state=random_state,
+    )
+
+    benchmark_results = []
+
+    best_model = None
+    best_model_name = None
+    best_score = -np.inf
+    best_params = None
+
+    for model_name, (pipeline, param_grid) in candidates.items():
+
+        print()
+        print("-" * 70)
+        print(f"Training candidate: {model_name}")
+        print("-" * 70)
+
+        search = GridSearchCV(
+            estimator=pipeline,
+            param_grid=param_grid,
+            scoring="f1",
+            cv=cv,
+            n_jobs=-1,
+            refit=True,
+            verbose=1,
+        )
+
+        search.fit(
+            X_train,
+            y_train,
+        )
+
+        print()
+        print(
+            f"Best CV F1: {search.best_score_:.4f}"
+        )
+
+        print(
+            f"Best parameters: {search.best_params_}"
+        )
+
+        validation_predictions = search.predict(
+            X_val
+        )
+
+        validation_accuracy = accuracy_score(
+            y_val,
+            validation_predictions,
+        )
+
+        validation_precision = precision_score(
+            y_val,
+            validation_predictions,
+            zero_division=0,
+        )
+
+        validation_recall = recall_score(
+            y_val,
+            validation_predictions,
+            zero_division=0,
+        )
+
+        validation_f1 = f1_score(
+            y_val,
+            validation_predictions,
+            zero_division=0,
+        )
+
+        try:
+            validation_probabilities = (
+                search.predict_proba(X_val)[:, 1]
+            )
+
+            validation_auc = roc_auc_score(
+                y_val,
+                validation_probabilities,
+            )
+
+        except Exception:
+            validation_auc = float("nan")
+
+        result = {
+            "model": model_name,
+            "cv_f1": float(search.best_score_),
+            "validation_accuracy": float(
+                validation_accuracy
+            ),
+            "validation_precision": float(
+                validation_precision
+            ),
+            "validation_recall": float(
+                validation_recall
+            ),
+            "validation_f1": float(
+                validation_f1
+            ),
+            "validation_roc_auc": (
+                float(validation_auc)
+                if np.isfinite(validation_auc)
+                else None
+            ),
+            "best_params": search.best_params_,
+        }
+
+        benchmark_results.append(result)
+
+        print(
+            f"Validation Accuracy : "
+            f"{validation_accuracy:.4f}"
+        )
+
+        print(
+            f"Validation Precision: "
+            f"{validation_precision:.4f}"
+        )
+
+        print(
+            f"Validation Recall   : "
+            f"{validation_recall:.4f}"
+        )
+
+        print(
+            f"Validation F1       : "
+            f"{validation_f1:.4f}"
+        )
+
+        if np.isfinite(validation_auc):
+            print(
+                f"Validation ROC-AUC  : "
+                f"{validation_auc:.4f}"
+            )
+
+        # Select based on cross-validation F1.
+        if search.best_score_ > best_score:
+            best_score = search.best_score_
+            best_model = search.best_estimator_
+            best_model_name = model_name
+            best_params = search.best_params_
+
+    if best_model is None:
+        raise RuntimeError(
+            "No model was successfully trained."
+        )
+
+    # --------------------------------------------------------
+    # 6. Refit best model on train + validation data
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print("STEP 5: REFITTING BEST MODEL")
+    print("=" * 70)
+
+    print(
+        f"Selected model: {best_model_name}"
+    )
+
+    print(
+        f"Best CV F1: {best_score:.4f}"
+    )
+
+    print(
+        f"Best parameters: {best_params}"
+    )
+
+    X_train_final = np.vstack(
+        [
+            X_train,
+            X_val,
+        ]
+    )
+
+    y_train_final = np.concatenate(
+        [
+            y_train,
+            y_val,
+        ]
+    )
+
+    best_model.fit(
+        X_train_final,
+        y_train_final,
+    )
+
+    # --------------------------------------------------------
+    # 7. Calibration
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print("STEP 6: CALIBRATING PROBABILITIES")
+    print("=" * 70)
+
+    try:
+        calibrated_model = CalibratedClassifierCV(
+            estimator=best_model,
+            method="sigmoid",
+            cv=5,
+        )
+
+        calibrated_model.fit(
+            X_train_final,
+            y_train_final,
+        )
+
+        final_model = calibrated_model
+
+        print(
+            "Probability calibration completed."
+        )
+
+    except Exception as exc:
+
+        print(
+            f"Calibration failed: {exc}"
+        )
+
+        print(
+            "Using the best uncalibrated model."
+        )
+
+        final_model = best_model
+
+    # --------------------------------------------------------
+    # 8. Final test evaluation
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print("STEP 7: FINAL TEST EVALUATION")
+    print("=" * 70)
+
+    final_results = evaluate_model(
+        final_model,
+        X_test,
+        y_test,
+        best_model_name,
+    )
+
+    # --------------------------------------------------------
+    # 9. Save model
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print("STEP 8: SAVING MODEL")
+    print("=" * 70)
+
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    model_path = (
+        output_dir /
+        "voice_model.joblib"
+    )
+
+    joblib.dump(
+        final_model,
+        model_path,
+    )
+
+    print(
+        f"Model saved to: {model_path}"
+    )
+
+    # --------------------------------------------------------
+    # 10. Save metadata
+    # --------------------------------------------------------
+
+    metadata = {
+        "feature_count": FEATURE_COUNT,
+        "sample_rate": SAMPLE_RATE,
+        "class_order": CLASS_ORDER,
+        "model_name": best_model_name,
+        "best_cv_f1": float(best_score),
+        "best_params": best_params,
+        "benchmark_results": benchmark_results,
+        "final_test_results": final_results,
+        "train_samples": int(len(X_train)),
+        "validation_samples": int(len(X_val)),
+        "test_samples": int(len(X_test)),
+        "total_samples": int(len(X)),
+    }
+
+    metadata_path = (
+        output_dir /
+        "voice_model_metadata.json"
+    )
+
+    with open(
+        metadata_path,
+        "w",
+        encoding="utf-8",
+    ) as file:
+        json.dump(
+            metadata,
+            file,
+            indent=2,
+            default=str,
+        )
+
+    print(
+        f"Metadata saved to: {metadata_path}"
+    )
+
+    print()
+    print("=" * 70)
+    print("VOICE MODEL TRAINING COMPLETE")
+    print("=" * 70)
+
+    print()
+    print("Final Test Results:")
+
+    for key, value in final_results.items():
+
+        if key not in {
+            "model",
+            "confusion_matrix",
+        }:
+            print(
+                f"{key}: {value}"
+            )
+
+    print()
+    print(
+        f"Model: {model_path}"
+    )
+
+    return final_model, final_results
+
+
+# ============================================================
+# COMMAND-LINE ENTRY POINT
+# ============================================================
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Train NeuroSense voice Parkinson's model."
+    )
+
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="ml/datasets",
+        help="Path to dataset root.",
+    )
+
+    parser.add_argument(
+        "--output",
+        type=str,
+        default="ml/models",
+        help="Directory where the trained model is saved.",
+    )
+
+    parser.add_argument(
+        "--test-size",
+        type=float,
+        default=0.20,
+        help="Fraction of data used for the final test set.",
+    )
+
+    parser.add_argument(
+        "--validation-size",
+        type=float,
+        default=0.20,
+        help="Fraction of the remaining training data used for validation.",
+    )
+
+    parser.add_argument(
+        "--random-state",
+        type=int,
+        default=42,
+        help="Random seed.",
+    )
+
+    args = parser.parse_args()
+
+    train(
+        dataset_root=Path(args.dataset),
+        output_dir=Path(args.output),
+        test_size=args.test_size,
+        validation_size=args.validation_size,
+        random_state=args.random_state,
+    )
+
+
+if __name__ == "__main__":
+    main()
+
+
+==================================================
+FILE: ml\augment_voice.py
+==================================================
+from pathlib import Path
+import random
+
+import numpy as np
+import librosa
+import soundfile as sf
+
+
+# ============================================================
+# PATHS
+# ============================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+
+SOURCE_DIR = BASE_DIR / "datasets" / "voice"
+OUTPUT_DIR = BASE_DIR / "datasets" / "voice_augmented"
+
+random.seed(42)
+np.random.seed(42)
+
+# Number of augmented versions per original
+AUGMENTATIONS_PER_FILE = 4
+
+TARGET_SR = 16000
+
+
+# ============================================================
+# AUGMENTATION FUNCTIONS
+# ============================================================
+
+def add_noise(audio):
+    """
+    Add very small background noise.
+    """
+    noise_level = random.uniform(0.002, 0.008)
+
+    noise = np.random.normal(
+        0,
+        noise_level,
+        size=len(audio)
+    )
+
+    return audio + noise
+
+
+def time_stretch(audio):
+    """
+    Slightly speed up or slow down the recording.
+    """
+    rate = random.choice([
+        0.97,
+        1.03
+    ])
+
+    return librosa.effects.time_stretch(
+        audio,
+        rate=rate
+    )
+
+
+def change_volume(audio):
+    """
+    Small volume variation.
+    """
+    factor = random.uniform(
+        0.90,
+        1.10
+    )
+
+    return audio * factor
+
+
+def time_shift(audio):
+    """
+    Shift audio slightly left or right.
+    """
+    shift = random.randint(
+        -800,
+        800
+    )
+
+    return np.roll(
+        audio,
+        shift
+    )
+
+
+# ============================================================
+# PROCESS DATASET
+# ============================================================
+
+total_original = 0
+total_augmented = 0
+
+classes = [
+    "healthy",
+    "parkinson"
+]
+
+
+for class_name in classes:
+
+    source_class = SOURCE_DIR / class_name
+    output_class = OUTPUT_DIR / class_name
+
+    output_class.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    files = list(
+        source_class.glob("*.wav")
+    )
+
+    print(
+        f"\n{class_name}: "
+        f"{len(files)} original recordings"
+    )
+
+    for audio_path in files:
+
+        try:
+
+            audio, sr = librosa.load(
+                audio_path,
+                sr=TARGET_SR,
+                mono=True
+            )
+
+        except Exception as e:
+
+            print(
+                f"Skipping "
+                f"{audio_path.name}: {e}"
+            )
+
+            continue
+
+        total_original += 1
+
+        original_name = audio_path.stem
+
+        # ----------------------------------------------------
+        # SAVE ORIGINAL
+        # ----------------------------------------------------
+
+        sf.write(
+            output_class /
+            f"{original_name}_original.wav",
+            audio,
+            TARGET_SR
+        )
+
+        # ----------------------------------------------------
+        # CREATE AUGMENTATIONS
+        # ----------------------------------------------------
+
+        for i in range(
+            AUGMENTATIONS_PER_FILE
+        ):
+
+            aug = audio.copy()
+
+            # Randomly choose one or more
+            # realistic transformations
+
+            operations = random.sample(
+                [
+                    "noise",
+                    "stretch",
+                    "volume",
+                    "shift"
+                ],
+                k=random.randint(1, 2)
+            )
+
+            for operation in operations:
+
+                if operation == "noise":
+
+                    aug = add_noise(aug)
+
+                elif operation == "stretch":
+
+                    aug = time_stretch(aug)
+
+                elif operation == "volume":
+
+                    aug = change_volume(aug)
+
+                elif operation == "shift":
+
+                    aug = time_shift(aug)
+
+            # Prevent clipping
+            max_value = np.max(
+                np.abs(aug)
+            )
+
+            if max_value > 0.99:
+
+                aug = (
+                    aug / max_value
+                ) * 0.99
+
+            output_name = (
+                f"{original_name}"
+                f"_aug_{i + 1}.wav"
+            )
+
+            sf.write(
+                output_class /
+                output_name,
+                aug,
+                TARGET_SR
+            )
+
+            total_augmented += 1
+
+
+# ============================================================
+# SUMMARY
+# ============================================================
+
+print("\n" + "=" * 60)
+print("VOICE DATA AUGMENTATION COMPLETE")
+print("=" * 60)
+
+print(
+    f"Original recordings processed : "
+    f"{total_original}"
+)
+
+print(
+    f"Augmented recordings created  : "
+    f"{total_augmented}"
+)
+
+print(
+    f"Total recordings              : "
+    f"{total_original + total_augmented}"
+)
+
+print("\nSaved to:")
+print(OUTPUT_DIR)

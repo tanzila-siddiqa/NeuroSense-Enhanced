@@ -1,0 +1,31 @@
+{
+  "loss": 0.9693446844816208,
+  "accuracy": 0.775,
+  "precision": 0.64,
+  "recall": 1.0,
+  "f1": 0.7804878048780488,
+  "confusion_matrix": [
+    [
+      15,
+      9
+    ],
+    [
+      0,
+      16
+    ]
+  ],
+  "roc_auc": 0.8828125,
+  "n_test": 40,
+  "task": "spiral",
+  "architecture": "resnet50",
+  "image_size": 224,
+  "seed": 42,
+  "epochs_completed": 10,
+  "train_images": 184,
+  "val_images": 40,
+  "test_images": 40,
+  "train_participants": 46,
+  "val_participants": 10,
+  "test_participants": 10,
+  "augmented_train_images": 0
+}

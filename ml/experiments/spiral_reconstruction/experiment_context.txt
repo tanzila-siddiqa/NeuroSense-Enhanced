@@ -1,0 +1,4237 @@
+NEUROSENSE SPIRAL EXPERIMENT CONTEXT
+Generated: 11/20/2026 12:44:44
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\augment_circle.py ==========
+from pathlib import Path
+from PIL import Image, ImageEnhance
+import random
+
+# --------------------------------------------------
+# PATHS
+# --------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent
+
+SOURCE_DIR = BASE_DIR / "datasets" / "drawing" / "circle"
+OUTPUT_DIR = BASE_DIR / "datasets" / "drawing" / "circle_augmented"
+
+random.seed(42)
+
+# Number of augmented images per original
+AUGMENTATIONS_PER_IMAGE = 5
+
+
+# --------------------------------------------------
+# AUGMENTATION FUNCTIONS
+# --------------------------------------------------
+
+def rotate_image(img, angle):
+    return img.rotate(angle, resample=Image.Resampling.BICUBIC, fillcolor="white")
+
+
+def scale_image(img, scale):
+    width, height = img.size
+
+    new_width = int(width * scale)
+    new_height = int(height * scale)
+
+    resized = img.resize(
+        (new_width, new_height),
+        Image.Resampling.BICUBIC
+    )
+
+    canvas = Image.new("RGB", (width, height), "white")
+
+    x = (width - new_width) // 2
+    y = (height - new_height) // 2
+
+    canvas.paste(resized, (x, y))
+
+    return canvas
+
+
+def shift_image(img, dx, dy):
+    width, height = img.size
+
+    shifted = Image.new("RGB", (width, height), "white")
+    shifted.paste(img, (dx, dy))
+
+    return shifted
+
+
+# --------------------------------------------------
+# PROCESS DATASET
+# --------------------------------------------------
+
+total_original = 0
+total_augmented = 0
+
+classes = ["healthy", "parkinson"]
+
+for class_name in classes:
+
+    source_class = SOURCE_DIR / class_name
+    output_class = OUTPUT_DIR / class_name
+
+    output_class.mkdir(parents=True, exist_ok=True)
+
+    images = list(source_class.glob("*.jpg"))
+
+    print(f"\n{class_name}: {len(images)} original images")
+
+    for image_path in images:
+
+        try:
+            img = Image.open(image_path).convert("RGB")
+        except Exception as e:
+            print(f"Skipping {image_path.name}: {e}")
+            continue
+
+        total_original += 1
+
+        # --------------------------------------------------
+        # SAVE ORIGINAL
+        # --------------------------------------------------
+
+        original_name = image_path.stem
+
+        img.save(
+            output_class / f"{original_name}_original.jpg",
+            quality=95
+        )
+
+        # --------------------------------------------------
+        # CREATE AUGMENTATIONS
+        # --------------------------------------------------
+
+        for i in range(AUGMENTATIONS_PER_IMAGE):
+
+            aug = img.copy()
+
+            # 1. Small rotation
+            angle = random.uniform(-8, 8)
+            aug = rotate_image(aug, angle)
+
+            # 2. Small scaling
+            scale = random.uniform(0.94, 1.06)
+            aug = scale_image(aug, scale)
+
+            # 3. Small translation
+            dx = random.randint(-8, 8)
+            dy = random.randint(-8, 8)
+            aug = shift_image(aug, dx, dy)
+
+            # Save
+            output_name = (
+                f"{original_name}_aug_{i + 1}.jpg"
+            )
+
+            aug.save(
+                output_class / output_name,
+                quality=95
+            )
+
+            total_augmented += 1
+
+
+# --------------------------------------------------
+# SUMMARY
+# --------------------------------------------------
+
+print("\n" + "=" * 50)
+print("CIRCLE DATA AUGMENTATION COMPLETE")
+print("=" * 50)
+
+print(f"Original images processed : {total_original}")
+print(f"Augmented images created  : {total_augmented}")
+print(f"Total images              : {total_original + total_augmented}")
+
+print(f"\nSaved to:")
+print(OUTPUT_DIR)
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\evaluate_drawing_models.py ==========
+
+import argparse
+import csv
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import matplotlib.pyplot as plt
+
+from torch.utils.data import DataLoader
+
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    confusion_matrix,
+    roc_auc_score,
+    balanced_accuracy_score,
+    brier_score_loss,
+)
+
+from sklearn.calibration import calibration_curve
+
+from ml import train_drawing_experiment as trainer
+
+
+# ============================================================
+# PATHS AND SETTINGS
+# ============================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+
+EXPERIMENT_DIR = (
+    BASE_DIR / "experiments" / "image_model_comparison"
+)
+
+REPORT_DIR = (
+    BASE_DIR / "reports" / "image_model_evaluation"
+)
+
+MODELS = [
+    "resnet18",
+    "vgg16",
+    "vgg19",
+    "resnet50",
+    "mobilenet_v2",
+    "inception_resnet_v2",
+    "efficientnet_v2_s",
+    "convnext_tiny",
+]
+
+BATCH_SIZE = 16
+BOOTSTRAP_ITERATIONS = 2000
+SEED = 42
+
+# Comprehensive scoring weights
+WEIGHTS = {
+    "sensitivity": 0.20,
+    "specificity": 0.20,
+    "balanced_accuracy": 0.15,
+    "roc_auc": 0.15,
+    "f1": 0.10,
+    "brier_score": 0.10,
+    "accuracy": 0.05,
+    "precision": 0.05,
+}
+
+
+# ============================================================
+# CREATE MODEL ARCHITECTURES
+# ============================================================
+
+def create_model(model_name):
+
+    from torchvision import models
+
+    if model_name == "resnet18":
+
+        model = models.resnet18(weights=None)
+        model.fc = nn.Linear(model.fc.in_features, 2)
+
+    elif model_name == "resnet50":
+
+        model = models.resnet50(weights=None)
+        model.fc = nn.Linear(model.fc.in_features, 2)
+
+    elif model_name == "vgg16":
+
+        model = models.vgg16(weights=None)
+        model.classifier[6] = nn.Linear(
+            model.classifier[6].in_features, 2
+        )
+
+    elif model_name == "vgg19":
+
+        model = models.vgg19(weights=None)
+        model.classifier[6] = nn.Linear(
+            model.classifier[6].in_features, 2
+        )
+
+    elif model_name == "mobilenet_v2":
+
+        model = models.mobilenet_v2(weights=None)
+        model.classifier[1] = nn.Linear(
+            model.classifier[1].in_features, 2
+        )
+
+    elif model_name == "efficientnet_v2_s":
+
+        model = models.efficientnet_v2_s(weights=None)
+        model.classifier[1] = nn.Linear(
+            model.classifier[1].in_features, 2
+        )
+
+    elif model_name == "convnext_tiny":
+
+        model = models.convnext_tiny(weights=None)
+        model.classifier[2] = nn.Linear(
+            model.classifier[2].in_features, 2
+        )
+
+    elif model_name == "inception_resnet_v2":
+
+        import timm
+
+        model = timm.create_model(
+            "inception_resnet_v2",
+            pretrained=False,
+            num_classes=2,
+        )
+
+    else:
+        raise ValueError(
+            f"Unsupported model: {model_name}"
+        )
+
+    return model
+
+
+# ============================================================
+# LOAD EXISTING TRAINED CHECKPOINT
+# ============================================================
+
+def load_model(task, model_name, device):
+
+    model_path = (
+        EXPERIMENT_DIR
+        / f"drawing_{task}_{model_name}.pt"
+    )
+
+    if not model_path.exists():
+
+        raise FileNotFoundError(
+            f"Checkpoint not found: {model_path}"
+        )
+
+    checkpoint = torch.load(
+        model_path,
+        map_location=device,
+        weights_only=True,
+    )
+
+    model = create_model(model_name)
+
+    model.load_state_dict(
+        checkpoint["state_dict"]
+    )
+
+    model = model.to(device)
+    model.eval()
+
+    return model, checkpoint
+
+
+# ============================================================
+# GENERATE PREDICTIONS
+# ============================================================
+
+def get_predictions(model, loader, device):
+
+    y_true = []
+    y_pred = []
+    y_prob = []
+
+    with torch.no_grad():
+
+        for images, labels in loader:
+
+            images = images.to(device)
+
+            outputs = model(images)
+
+            probabilities = torch.softmax(
+                outputs, dim=1
+            )[:, 1]
+
+            predictions = torch.argmax(
+                outputs, dim=1
+            )
+
+            y_true.extend(
+                labels.cpu().numpy().tolist()
+            )
+
+            y_pred.extend(
+                predictions.cpu().numpy().tolist()
+            )
+
+            y_prob.extend(
+                probabilities.cpu().numpy().tolist()
+            )
+
+    return (
+        np.asarray(y_true, dtype=int),
+        np.asarray(y_pred, dtype=int),
+        np.asarray(y_prob, dtype=float),
+    )
+
+
+# ============================================================
+# PARTICIPANT-LEVEL BOOTSTRAP CONFIDENCE INTERVALS
+# ============================================================
+
+def participant_bootstrap_ci(
+    y_true,
+    y_pred,
+    records,
+    iterations=BOOTSTRAP_ITERATIONS,
+):
+
+    groups = {}
+
+    for index, record in enumerate(records):
+
+        key = (
+            record["label"],
+            record["participant"],
+        )
+
+        groups.setdefault(key, []).append(index)
+
+    healthy_participants = [
+        indices
+        for (label, participant), indices in groups.items()
+        if label == 0
+    ]
+
+    pd_participants = [
+        indices
+        for (label, participant), indices in groups.items()
+        if label == 1
+    ]
+
+    if not healthy_participants or not pd_participants:
+        return {}
+
+    rng = np.random.default_rng(SEED)
+
+    results = {
+        "accuracy": [],
+        "sensitivity": [],
+        "specificity": [],
+    }
+
+    for _ in range(iterations):
+
+        sampled_healthy = rng.integers(
+            0,
+            len(healthy_participants),
+            size=len(healthy_participants),
+        )
+
+        sampled_pd = rng.integers(
+            0,
+            len(pd_participants),
+            size=len(pd_participants),
+        )
+
+        sampled_indices = []
+
+        for index in sampled_healthy:
+
+            sampled_indices.extend(
+                healthy_participants[index]
+            )
+
+        for index in sampled_pd:
+
+            sampled_indices.extend(
+                pd_participants[index]
+            )
+
+        true_sample = y_true[sampled_indices]
+        pred_sample = y_pred[sampled_indices]
+
+        cm = confusion_matrix(
+            true_sample,
+            pred_sample,
+            labels=[0, 1],
+        )
+
+        tn, fp, fn, tp = cm.ravel()
+
+        results["accuracy"].append(
+            accuracy_score(
+                true_sample,
+                pred_sample,
+            )
+        )
+
+        results["sensitivity"].append(
+            tp / (tp + fn)
+            if (tp + fn)
+            else np.nan
+        )
+
+        results["specificity"].append(
+            tn / (tn + fp)
+            if (tn + fp)
+            else np.nan
+        )
+
+    intervals = {}
+
+    for name, values in results.items():
+
+        values = np.asarray(
+            values,
+            dtype=float,
+        )
+
+        values = values[
+            np.isfinite(values)
+        ]
+
+        if len(values):
+
+            intervals[name] = {
+                "lower_95": float(
+                    np.percentile(values, 2.5)
+                ),
+
+                "upper_95": float(
+                    np.percentile(values, 97.5)
+                ),
+            }
+
+    return intervals
+
+
+# ============================================================
+# CALCULATE EVALUATION METRICS
+# ============================================================
+
+def calculate_metrics(
+    y_true,
+    y_pred,
+    y_prob,
+    records,
+):
+
+    cm = confusion_matrix(
+        y_true,
+        y_pred,
+        labels=[0, 1],
+    )
+
+    tn, fp, fn, tp = cm.ravel()
+
+    sensitivity = (
+        tp / (tp + fn)
+        if (tp + fn)
+        else 0.0
+    )
+
+    specificity = (
+        tn / (tn + fp)
+        if (tn + fp)
+        else 0.0
+    )
+
+    try:
+
+        roc_auc = roc_auc_score(
+            y_true,
+            y_prob,
+        )
+
+    except ValueError:
+
+        roc_auc = None
+
+    metrics = {
+
+        "accuracy": float(
+            accuracy_score(y_true, y_pred)
+        ),
+
+        "precision": float(
+            precision_score(
+                y_true,
+                y_pred,
+                zero_division=0,
+            )
+        ),
+
+        "sensitivity": float(sensitivity),
+
+        "recall": float(sensitivity),
+
+        "specificity": float(specificity),
+
+        "balanced_accuracy": float(
+            balanced_accuracy_score(
+                y_true,
+                y_pred,
+            )
+        ),
+
+        "f1": float(
+            f1_score(
+                y_true,
+                y_pred,
+                zero_division=0,
+            )
+        ),
+
+        "roc_auc": (
+            float(roc_auc)
+            if roc_auc is not None
+            else None
+        ),
+
+        "brier_score": float(
+            brier_score_loss(
+                y_true,
+                y_prob,
+            )
+        ),
+
+        "confusion_matrix": cm.tolist(),
+
+        "n_images": int(len(y_true)),
+
+        "n_participants": int(
+            len({
+                (
+                    record["label"],
+                    record["participant"],
+                )
+                for record in records
+            })
+        ),
+    }
+
+    metrics["confidence_intervals_95"] = (
+        participant_bootstrap_ci(
+            y_true,
+            y_pred,
+            records,
+        )
+    )
+
+    return metrics
+
+
+# ============================================================
+# SAVE INDIVIDUAL PREDICTIONS
+# ============================================================
+
+def save_predictions(
+    task,
+    model_name,
+    split_name,
+    records,
+    y_true,
+    y_pred,
+    y_prob,
+    output_dir,
+):
+
+    path = (
+        output_dir
+        / f"{task}_{model_name}_{split_name}_predictions.csv"
+    )
+
+    with open(
+        path,
+        "w",
+        newline="",
+        encoding="utf-8",
+    ) as file:
+
+        writer = csv.writer(file)
+
+        writer.writerow([
+            "participant",
+            "actual_label",
+            "predicted_label",
+            "pd_probability",
+        ])
+
+        for record, actual, predicted, probability in zip(
+            records,
+            y_true,
+            y_pred,
+            y_prob,
+        ):
+
+            writer.writerow([
+                record["participant"],
+
+                "PD" if actual == 1 else "HC",
+
+                "PD" if predicted == 1 else "HC",
+
+                float(probability),
+            ])
+
+    return path
+
+
+# ============================================================
+# SAVE CALIBRATION CURVE
+# ============================================================
+
+def save_calibration_plot(
+    task,
+    model_name,
+    validation_data,
+    test_data,
+    output_dir,
+):
+
+    plt.figure(figsize=(7, 6))
+
+    for split_name, y_true, y_prob in [
+
+        (
+            "Validation",
+            validation_data[0],
+            validation_data[1],
+        ),
+
+        (
+            "Test",
+            test_data[0],
+            test_data[1],
+        ),
+
+    ]:
+
+        fraction_positive, mean_probability = (
+            calibration_curve(
+                y_true,
+                y_prob,
+                n_bins=10,
+                strategy="uniform",
+            )
+        )
+
+        plt.plot(
+            mean_probability,
+            fraction_positive,
+            marker="o",
+            label=split_name,
+        )
+
+    plt.plot(
+        [0, 1],
+        [0, 1],
+        linestyle="--",
+        label="Perfect calibration",
+    )
+
+    plt.xlabel("Mean predicted probability")
+    plt.ylabel("Observed positive fraction")
+
+    plt.title(
+        f"{task.title()} - {model_name} Calibration"
+    )
+
+    plt.legend()
+    plt.grid(True)
+    plt.tight_layout()
+
+    path = (
+        output_dir
+        / f"{task}_{model_name}_calibration.png"
+    )
+
+    plt.savefig(
+        path,
+        dpi=200,
+    )
+
+    plt.close()
+
+    return path
+
+
+# ============================================================
+# COMPREHENSIVE WEIGHTED SCORE
+# ============================================================
+
+def calculate_weighted_score(metrics):
+
+    return (
+
+        0.20 * metrics["sensitivity"]
+
+        + 0.20 * metrics["specificity"]
+
+        + 0.15 * metrics["balanced_accuracy"]
+
+        + 0.15 * metrics["roc_auc"]
+
+        + 0.10 * metrics["f1"]
+
+        + 0.10 * (1 - metrics["brier_score"])
+
+        + 0.05 * metrics["accuracy"]
+
+        + 0.05 * metrics["precision"]
+
+    )
+
+
+# ============================================================
+# EVALUATE ONE DRAWING TASK
+# ============================================================
+
+def evaluate_task(task):
+
+    output_dir = REPORT_DIR / task
+
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    device = torch.device(
+        "cuda"
+        if torch.cuda.is_available()
+        else "cpu"
+    )
+
+    print("\n" + "=" * 65)
+
+    print(
+        f"{task.upper()} COMPLETE MODEL EVALUATION"
+    )
+
+    print("=" * 65)
+
+    print(f"Device: {device}")
+
+    (
+        train_records,
+        val_records,
+        test_records,
+        train_participants,
+        val_participants,
+        test_participants,
+    ) = trainer.build_datasets(task)
+
+    print("\nParticipant split reproduced:")
+
+    print(
+        f"Train: {len(train_participants)}"
+    )
+
+    print(
+        f"Validation: {len(val_participants)}"
+    )
+
+    print(
+        f"Test: {len(test_participants)}"
+    )
+
+    ranking = []
+
+    # Evaluate all eight saved architectures
+    for model_name in MODELS:
+
+        print("\n" + "-" * 65)
+
+        print(f"Evaluating {model_name}")
+
+        print("-" * 65)
+
+        model, checkpoint = load_model(
+            task,
+            model_name,
+            device,
+        )
+
+        image_size = checkpoint["image_size"]
+
+        _, eval_transform = (
+            trainer.create_transforms(
+                image_size
+            )
+        )
+
+        val_dataset = trainer.DrawingDataset(
+            val_records,
+            eval_transform,
+        )
+
+        test_dataset = trainer.DrawingDataset(
+            test_records,
+            eval_transform,
+        )
+
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=BATCH_SIZE,
+            shuffle=False,
+            num_workers=0,
+        )
+
+        test_loader = DataLoader(
+            test_dataset,
+            batch_size=BATCH_SIZE,
+            shuffle=False,
+            num_workers=0,
+        )
+
+        # ----------------------------------------
+        # VALIDATION EVALUATION
+        # ----------------------------------------
+
+        val_true, val_pred, val_prob = (
+            get_predictions(
+                model,
+                val_loader,
+                device,
+            )
+        )
+
+        val_metrics = calculate_metrics(
+            val_true,
+            val_pred,
+            val_prob,
+            val_records,
+        )
+
+        # ----------------------------------------
+        # TEST EVALUATION
+        # ----------------------------------------
+
+        test_true, test_pred, test_prob = (
+            get_predictions(
+                model,
+                test_loader,
+                device,
+            )
+        )
+
+        test_metrics = calculate_metrics(
+            test_true,
+            test_pred,
+            test_prob,
+            test_records,
+        )
+
+        # ----------------------------------------
+        # SAVE PREDICTIONS
+        # ----------------------------------------
+
+        save_predictions(
+            task,
+            model_name,
+            "validation",
+            val_records,
+            val_true,
+            val_pred,
+            val_prob,
+            output_dir,
+        )
+
+        save_predictions(
+            task,
+            model_name,
+            "test",
+            test_records,
+            test_true,
+            test_pred,
+            test_prob,
+            output_dir,
+        )
+
+        # ----------------------------------------
+        # SAVE CALIBRATION CURVE
+        # ----------------------------------------
+
+        save_calibration_plot(
+            task,
+            model_name,
+            (val_true, val_prob),
+            (test_true, test_prob),
+            output_dir,
+        )
+
+        # ----------------------------------------
+        # SAVE COMPLETE METRICS
+        # ----------------------------------------
+
+        result = {
+
+            "task": task,
+
+            "architecture": model_name,
+
+            "validation": val_metrics,
+
+            "test": test_metrics,
+
+        }
+
+        metrics_path = (
+            output_dir
+            / f"{task}_{model_name}_complete_metrics.json"
+        )
+
+        with open(
+            metrics_path,
+            "w",
+            encoding="utf-8",
+        ) as file:
+
+            json.dump(
+                result,
+                file,
+                indent=4,
+            )
+
+        # ----------------------------------------
+        # VALIDATION-BASED MODEL SCORE
+        # ----------------------------------------
+
+        if val_metrics["roc_auc"] is None:
+
+            raise ValueError(
+                f"Validation ROC-AUC unavailable "
+                f"for {model_name}."
+            )
+
+        score = calculate_weighted_score(
+            val_metrics
+        )
+
+        ranking.append({
+
+            "architecture": model_name,
+
+            "weighted_validation_score": score,
+
+            **{
+                f"validation_{key}": value
+
+                for key, value in val_metrics.items()
+
+                if isinstance(value, (int, float))
+            },
+
+        })
+
+        # ----------------------------------------
+        # DISPLAY METRICS
+        # ----------------------------------------
+
+        print(
+            f"Validation accuracy: "
+            f"{val_metrics['accuracy']:.4f}"
+        )
+
+        print(
+            f"Validation sensitivity: "
+            f"{val_metrics['sensitivity']:.4f}"
+        )
+
+        print(
+            f"Validation specificity: "
+            f"{val_metrics['specificity']:.4f}"
+        )
+
+        print(
+            f"Validation balanced accuracy: "
+            f"{val_metrics['balanced_accuracy']:.4f}"
+        )
+
+        print(
+            f"Validation ROC-AUC: "
+            f"{val_metrics['roc_auc']:.4f}"
+        )
+
+        print(
+            f"Validation F1: "
+            f"{val_metrics['f1']:.4f}"
+        )
+
+        print(
+            f"Validation Brier score: "
+            f"{val_metrics['brier_score']:.4f}"
+        )
+
+        print(
+            f"Weighted validation score: "
+            f"{score * 100:.2f}%"
+        )
+
+        print(
+            f"Test accuracy: "
+            f"{test_metrics['accuracy']:.4f}"
+        )
+
+        print(
+            f"Test sensitivity: "
+            f"{test_metrics['sensitivity']:.4f}"
+        )
+
+        print(
+            f"Test specificity: "
+            f"{test_metrics['specificity']:.4f}"
+        )
+
+        del model
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # ========================================================
+    # RANK MODELS USING VALIDATION SCORES ONLY
+    # ========================================================
+
+    ranking.sort(
+        key=lambda item: (
+            item["weighted_validation_score"],
+            item["validation_balanced_accuracy"],
+            -item["validation_brier_score"],
+        ),
+        reverse=True,
+    )
+
+    for rank, item in enumerate(
+        ranking,
+        start=1,
+    ):
+
+        item["rank"] = rank
+
+    # ========================================================
+    # SAVE CSV RANKING
+    # ========================================================
+
+    ranking_path = (
+        output_dir
+        / f"{task}_validation_model_ranking.csv"
+    )
+
+    fieldnames = [
+
+        "rank",
+
+        "architecture",
+
+        "weighted_validation_score",
+
+        "validation_accuracy",
+
+        "validation_sensitivity",
+
+        "validation_specificity",
+
+        "validation_balanced_accuracy",
+
+        "validation_roc_auc",
+
+        "validation_f1",
+
+        "validation_brier_score",
+
+        "validation_precision",
+
+        "validation_n_images",
+
+        "validation_n_participants",
+
+    ]
+
+    with open(
+        ranking_path,
+        "w",
+        newline="",
+        encoding="utf-8",
+    ) as file:
+
+        writer = csv.DictWriter(
+            file,
+            fieldnames=fieldnames,
+            extrasaction="ignore",
+        )
+
+        writer.writeheader()
+
+        writer.writerows(ranking)
+
+    # ========================================================
+    # SAVE JSON RANKING
+    # ========================================================
+
+    report = {
+
+        "task": task,
+
+        "selection_basis": (
+            "Validation metrics only"
+        ),
+
+        "weights": WEIGHTS,
+
+        "number_of_models": len(ranking),
+
+        "ranking": ranking,
+
+        "best_candidate": (
+            ranking[0]["architecture"]
+        ),
+
+        "important_note": (
+            "Models are ranked using validation metrics only. "
+            "Test metrics are reported separately. "
+            "Participant-level bootstrap confidence intervals "
+            "are used to account for participant grouping. "
+            "Test results have been inspected during this "
+            "experiment and should not be described as an "
+            "untouched final evaluation."
+        ),
+
+    }
+
+    json_path = (
+        output_dir
+        / f"{task}_validation_model_ranking.json"
+    )
+
+    with open(
+        json_path,
+        "w",
+        encoding="utf-8",
+    ) as file:
+
+        json.dump(
+            report,
+            file,
+            indent=4,
+        )
+
+    # ========================================================
+    # DISPLAY FINAL RANKING
+    # ========================================================
+
+    print("\n" + "=" * 65)
+
+    print(
+        f"{task.upper()} VALIDATION RANKING"
+    )
+
+    print("=" * 65)
+
+    for item in ranking:
+
+        print(
+
+            f"{item['rank']}. "
+
+            f"{item['architecture']}: "
+
+            f"{item['weighted_validation_score'] * 100:.2f}%"
+
+        )
+
+    print("\nBest validation candidate:")
+
+    print(
+        ranking[0]["architecture"]
+    )
+
+    print("\nRanking report:")
+
+    print(ranking_path)
+
+    print("\nJSON report:")
+
+    print(json_path)
+
+    print("\nEvaluation completed successfully.")
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+if __name__ == "__main__":
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "NeuroSense drawing model evaluation"
+        )
+    )
+
+    parser.add_argument(
+        "--task",
+        choices=[
+            "spiral",
+            "circle",
+            "meander",
+        ],
+        required=True,
+    )
+
+    args = parser.parse_args()
+
+    evaluate_task(args.task)
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\fusion\circle_model_inference.py ==========
+
+from pathlib import Path
+import json
+
+import joblib
+import numpy as np
+import torch
+
+from .spiral_model_inference import (
+    create_sequence,
+    KinematicModel,
+    SUPPORTED_ARCHITECTURES,
+    SEQUENCE_LENGTH,
+    INPUT_CHANNELS,
+)
+from .drawing_task_fusion import select_dynamic_weights
+from .weight_comparison import compare_task_weights
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+MODEL_DIR = ROOT / "ml/models/three_task_deep_comparison/circle"
+
+SCALER_PATH = MODEL_DIR / "sequence_scaler.joblib"
+SELECTED_MODEL_PATH = MODEL_DIR / "selected_model.json"
+
+
+def load_circle_models():
+
+    for path in (SCALER_PATH, SELECTED_MODEL_PATH):
+        if not path.exists():
+            raise FileNotFoundError(f"Required Circle file not found: {path}")
+
+    with open(SELECTED_MODEL_PATH, "r", encoding="utf-8") as file:
+        selected_info = json.load(file)
+
+    architecture = selected_info.get("selected_architecture")
+
+    if architecture not in SUPPORTED_ARCHITECTURES:
+        raise ValueError(f"Invalid selected Circle architecture: {architecture}")
+
+    checkpoint_name = f"{architecture.replace('-', '_')}_best.pt"
+    config_name = f"{architecture.replace('-', '_')}_config.json"
+
+    checkpoint_path = MODEL_DIR / checkpoint_name
+    config_path = MODEL_DIR / config_name
+
+    for path in (checkpoint_path, config_path):
+        if not path.exists():
+            raise FileNotFoundError(f"Required Circle model file not found: {path}")
+
+    with open(config_path, "r", encoding="utf-8") as file:
+        config = json.load(file)
+
+    if config.get("task") != "circle":
+        raise ValueError("Selected model configuration is not for Circle.")
+
+    if config.get("architecture") != architecture:
+        raise ValueError("Circle selected architecture does not match configuration.")
+
+    if (
+        config.get("input_channels") != INPUT_CHANNELS
+        or config.get("sequence_length") != SEQUENCE_LENGTH
+    ):
+        raise ValueError("Unexpected Circle sequence configuration.")
+
+    model = KinematicModel(
+        architecture=architecture,
+        input_channels=config["input_channels"],
+        hidden_size=config["hidden_size"],
+        dropout=config["dropout"],
+    )
+
+    try:
+        state_dict = torch.load(
+            checkpoint_path, map_location=DEVICE, weights_only=True
+        )
+    except TypeError:
+        state_dict = torch.load(checkpoint_path, map_location=DEVICE)
+
+    model.load_state_dict(state_dict)
+    model.to(DEVICE).eval()
+
+    scaler = joblib.load(SCALER_PATH)
+
+    print("\n[CIRCLE FUSION] Kinematic model loaded successfully.", flush=True)
+    print("Selected architecture:", architecture, flush=True)
+    print("Checkpoint:", checkpoint_path.name, flush=True)
+
+    return model, scaler
+
+
+def predict_circle(image, strokes, p_static, loaded_models):
+
+    model, scaler = loaded_models
+
+    sequence = np.asarray(create_sequence(strokes), dtype=np.float32)
+
+    if sequence.shape != (SEQUENCE_LENGTH, INPUT_CHANNELS):
+        raise ValueError(f"Unexpected Circle sequence shape: {sequence.shape}")
+
+    if not np.all(np.isfinite(sequence)):
+        raise ValueError("Circle sequence contains NaN or infinite values.")
+
+    scaled_sequence = np.asarray(
+        scaler.transform(sequence), dtype=np.float32
+    )
+
+    if not np.all(np.isfinite(scaled_sequence)):
+        raise ValueError("Circle scaled sequence contains NaN or infinite values.")
+
+    tensor = torch.tensor(
+        scaled_sequence, dtype=torch.float32
+    ).unsqueeze(0).to(DEVICE)
+
+    with torch.inference_mode():
+        logits = model(tensor)
+        p_kinematic = float(torch.sigmoid(logits).item())
+
+    fusion = select_dynamic_weights(p_kinematic, float(p_static))
+
+    probability = fusion["fused_probability"]
+    inconclusive = fusion["inconclusive"]
+
+    prediction = (
+        "inconclusive"
+        if inconclusive
+        else ("parkinson" if probability >= 0.5 else "healthy")
+    )
+
+    print("\n========== CIRCLE KINEMATIC DIAGNOSTIC ==========", flush=True)
+    print("Raw kinematic logit:", float(logits.item()), flush=True)
+    print("Kinematic probability:", p_kinematic, flush=True)
+    print("Raw sequence shape:", sequence.shape, flush=True)
+    print("Scaled min:", float(scaled_sequence.min()), flush=True)
+    print("Scaled max:", float(scaled_sequence.max()), flush=True)
+    print("Scaled mean:", float(scaled_sequence.mean()), flush=True)
+    print("Scaled std:", float(scaled_sequence.std()), flush=True)
+    print("=================================================\n", flush=True)
+
+    return {
+        "p_static": float(p_static),
+        "p_kinematic": p_kinematic,
+        "probability": probability,
+        "prediction": prediction,
+        "confidence": max(probability, 1.0 - probability),
+        "weight_comparison": compare_task_weights(
+            p_kinematic, float(p_static)
+        ),
+        "selected_kinematic_weight": fusion["kinematic_weight"],
+        "selected_static_weight": fusion["static_weight"],
+        "kinematic_confidence": fusion["kinematic_confidence"],
+        "static_confidence": fusion["static_confidence"],
+        "fusion_method": fusion["weight_selection_method"],
+        "status": fusion["status"],
+        "model_disagreement": fusion["model_disagreement"],
+        "inconclusive": inconclusive,
+    }
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\fusion\drawing_task_fusion.py ==========
+
+import math
+
+
+# Engineering diagnostic threshold only.
+# This does not determine the final screening category.
+DISAGREEMENT_THRESHOLD = 0.50
+
+
+def _validate_probability(name, value):
+    value = float(value)
+
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError(f"{name} must be between 0 and 1.")
+
+    return value
+
+
+def fuse_task_probability(p_kinematic, p_static, kinematic_weight):
+    p_kinematic = _validate_probability(
+        "Kinematic probability", p_kinematic
+    )
+    p_static = _validate_probability(
+        "Static probability", p_static
+    )
+
+    kinematic_weight = float(kinematic_weight)
+
+    if (
+        not math.isfinite(kinematic_weight)
+        or not 0 <= kinematic_weight <= 1
+    ):
+        raise ValueError("Kinematic weight must be between 0 and 1.")
+
+    static_weight = 1.0 - kinematic_weight
+
+    return (
+        kinematic_weight * p_kinematic
+        + static_weight * p_static
+    )
+
+
+def get_model_confidence(probability):
+    probability = _validate_probability(
+        "Probability", probability
+    )
+
+    return abs(probability - 0.5) * 2.0
+
+
+def select_dynamic_weights(p_kinematic, p_static):
+    """
+    Confidence-weighted fusion.
+
+    Both model predictions contribute to the fused estimate.
+    Large disagreement is retained as a diagnostic warning;
+    it does not suppress the normal fused result.
+    """
+
+    p_kinematic = _validate_probability(
+        "Kinematic probability", p_kinematic
+    )
+    p_static = _validate_probability(
+        "Static probability", p_static
+    )
+
+    confidence_kinematic = get_model_confidence(p_kinematic)
+    confidence_static = get_model_confidence(p_static)
+
+    disagreement = abs(p_kinematic - p_static)
+
+    total_confidence = (
+        confidence_kinematic + confidence_static
+    )
+
+    if total_confidence < 1e-8:
+        kinematic_weight = 0.5
+    else:
+        raw_weight = (
+            confidence_kinematic / total_confidence
+        )
+
+        raw_weight = max(0.10, min(0.90, raw_weight))
+
+        selected_step = round(raw_weight * 10)
+        selected_step = max(1, min(9, selected_step))
+
+        kinematic_weight = selected_step / 10.0
+
+    static_weight = 1.0 - kinematic_weight
+
+    fused_probability = fuse_task_probability(
+        p_kinematic,
+        p_static,
+        kinematic_weight
+    )
+
+    high_disagreement = (
+        disagreement >= DISAGREEMENT_THRESHOLD
+    )
+
+    return {
+        "kinematic_confidence": round(
+            confidence_kinematic, 6
+        ),
+        "static_confidence": round(
+            confidence_static, 6
+        ),
+        "kinematic_weight": round(
+            kinematic_weight, 2
+        ),
+        "static_weight": round(
+            static_weight, 2
+        ),
+        "fused_probability": round(
+            fused_probability, 6
+        ),
+        "model_disagreement": round(
+            disagreement, 6
+        ),
+
+        # Diagnostic only: do not use this to replace
+        # the normal fused result with an Inconclusive label.
+        "inconclusive": False,
+        "high_disagreement": high_disagreement,
+        "status": "available",
+
+        "weight_selection_method": (
+            "Confidence-weighted fusion"
+        )
+    }
+
+
+def compare_task_weights(p_kinematic, p_static):
+    p_kinematic = _validate_probability(
+        "Kinematic probability", p_kinematic
+    )
+    p_static = _validate_probability(
+        "Static probability", p_static
+    )
+
+    results = []
+
+    for step in range(11):
+        weight = step / 10.0
+
+        probability = fuse_task_probability(
+            p_kinematic,
+            p_static,
+            weight
+        )
+
+        results.append({
+            "kinematic_weight": round(weight, 1),
+            "static_weight": round(1 - weight, 1),
+            "fused_probability": round(probability, 6)
+        })
+
+    return results
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\fusion\meander_model_inference.py ==========
+
+from pathlib import Path
+import json
+
+import joblib
+import numpy as np
+import torch
+import torch.nn as nn
+
+from .spiral_model_inference import create_sequence
+from .drawing_task_fusion import select_dynamic_weights
+from .weight_comparison import compare_task_weights
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+MODEL_DIR = ROOT / "ml/models/three_task_deep_comparison/meander"
+
+SCALER_PATH = MODEL_DIR / "sequence_scaler.joblib"
+SELECTED_MODEL_PATH = MODEL_DIR / "selected_model.json"
+
+FEATURE_NAMES = [
+    "x_norm", "y_norm", "vx", "vy", "ax",
+    "ay", "jx", "jy", "log_duration"
+]
+
+SEQUENCE_LENGTH = 128
+INPUT_CHANNELS = 9
+HIDDEN_SIZE = 32
+DROPOUT = 0.30
+
+SUPPORTED_ARCHITECTURES = [
+    "LSTM", "BiLSTM", "GRU", "1D-CNN", "CNN-LSTM", "CNN-BiGRU"
+]
+
+
+class MeanderKinematicModel(nn.Module):
+
+    def __init__(
+        self,
+        architecture,
+        input_channels=INPUT_CHANNELS,
+        hidden_size=HIDDEN_SIZE,
+        dropout=DROPOUT,
+    ):
+        super().__init__()
+        self.architecture = architecture
+
+        if architecture == "LSTM":
+            self.encoder = nn.LSTM(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True,
+            )
+            output_size = hidden_size
+
+        elif architecture == "BiLSTM":
+            self.encoder = nn.LSTM(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True,
+                bidirectional=True,
+            )
+            output_size = hidden_size * 2
+
+        elif architecture == "GRU":
+            self.encoder = nn.GRU(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True,
+            )
+            output_size = hidden_size
+
+        elif architecture == "1D-CNN":
+            self.encoder = nn.Sequential(
+                nn.Conv1d(input_channels, 32, kernel_size=5, padding=2),
+                nn.BatchNorm1d(32),
+                nn.ReLU(),
+                nn.MaxPool1d(2),
+                nn.Conv1d(32, 64, kernel_size=3, padding=1),
+                nn.BatchNorm1d(64),
+                nn.ReLU(),
+                nn.AdaptiveAvgPool1d(1),
+                nn.Flatten(),
+            )
+            output_size = 64
+
+        elif architecture in ["CNN-LSTM", "CNN-BiGRU"]:
+            self.cnn = nn.Sequential(
+                nn.Conv1d(input_channels, 32, kernel_size=5, padding=2),
+                nn.ReLU(),
+                nn.MaxPool1d(2),
+                nn.Conv1d(32, 64, kernel_size=3, padding=1),
+                nn.ReLU(),
+            )
+
+            if architecture == "CNN-LSTM":
+                self.rnn = nn.LSTM(
+                    input_size=64,
+                    hidden_size=hidden_size,
+                    batch_first=True,
+                )
+                output_size = hidden_size
+            else:
+                self.rnn = nn.GRU(
+                    input_size=64,
+                    hidden_size=hidden_size,
+                    batch_first=True,
+                    bidirectional=True,
+                )
+                output_size = hidden_size * 2
+
+        else:
+            raise ValueError(f"Unsupported Meander architecture: {architecture}")
+
+        self.classifier = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(output_size, 16),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(16, 1),
+        )
+
+    def forward(self, x):
+
+        if self.architecture in ["LSTM", "BiLSTM", "GRU"]:
+            _, state = self.encoder(x)
+            hidden = state[0] if isinstance(state, tuple) else state
+
+            if self.architecture == "BiLSTM":
+                features = torch.cat([hidden[-2], hidden[-1]], dim=1)
+            else:
+                features = hidden[-1]
+
+        elif self.architecture == "1D-CNN":
+            features = self.encoder(x.transpose(1, 2))
+
+        else:
+            features = self.cnn(x.transpose(1, 2))
+            features = features.transpose(1, 2)
+
+            _, state = self.rnn(features)
+            hidden = state[0] if isinstance(state, tuple) else state
+
+            if self.architecture == "CNN-BiGRU":
+                features = torch.cat([hidden[-2], hidden[-1]], dim=1)
+            else:
+                features = hidden[-1]
+
+        return self.classifier(features).squeeze(-1)
+
+
+def load_meander_models():
+
+    for path in (SELECTED_MODEL_PATH, SCALER_PATH):
+        if not path.exists():
+            raise FileNotFoundError(f"Required Meander file not found: {path}")
+
+    with open(SELECTED_MODEL_PATH, "r", encoding="utf-8") as file:
+        selected_info = json.load(file)
+
+    architecture = selected_info.get("selected_architecture")
+
+    if architecture not in SUPPORTED_ARCHITECTURES:
+        raise ValueError(f"Invalid selected Meander architecture: {architecture}")
+
+    checkpoint_name = f"{architecture.replace('-', '_')}_best.pt"
+    config_name = f"{architecture.replace('-', '_')}_config.json"
+
+    checkpoint_path = MODEL_DIR / checkpoint_name
+    config_path = MODEL_DIR / config_name
+
+    for path in (checkpoint_path, config_path):
+        if not path.exists():
+            raise FileNotFoundError(f"Selected Meander model file not found: {path}")
+
+    with open(config_path, "r", encoding="utf-8") as file:
+        config = json.load(file)
+
+    if config.get("task") != "meander":
+        raise ValueError("The selected model configuration is not for Meander.")
+
+    if config.get("architecture") != architecture:
+        raise ValueError("Selected architecture does not match model configuration.")
+
+    if (
+        config.get("input_channels") != INPUT_CHANNELS
+        or config.get("sequence_length") != SEQUENCE_LENGTH
+    ):
+        raise ValueError("Unexpected Meander sequence configuration.")
+
+    model = MeanderKinematicModel(
+        architecture=architecture,
+        input_channels=config["input_channels"],
+        hidden_size=config["hidden_size"],
+        dropout=config["dropout"],
+    )
+
+    try:
+        state_dict = torch.load(
+            checkpoint_path, map_location=DEVICE, weights_only=True
+        )
+    except TypeError:
+        state_dict = torch.load(checkpoint_path, map_location=DEVICE)
+
+    model.load_state_dict(state_dict)
+    model.to(DEVICE).eval()
+
+    scaler = joblib.load(SCALER_PATH)
+
+    print("\n[MEANDER FUSION] Kinematic model loaded.", flush=True)
+    print("Selected architecture:", architecture, flush=True)
+    print("Checkpoint:", checkpoint_path.name, flush=True)
+    print("Scaler:", SCALER_PATH.name, flush=True)
+
+    return model, scaler
+
+
+def _print_feature_diagnostics(sequence, title):
+
+    print(f"\n========== {title} ==========", flush=True)
+    print("Sequence shape:", sequence.shape, flush=True)
+    print("Overall min:", float(np.min(sequence)), flush=True)
+    print("Overall max:", float(np.max(sequence)), flush=True)
+    print("Overall mean:", float(np.mean(sequence)), flush=True)
+    print("Overall std:", float(np.std(sequence)), flush=True)
+
+    for i, name in enumerate(FEATURE_NAMES):
+        feature = sequence[:, i]
+        print(
+            f"{name}: min={np.min(feature):.3f}, "
+            f"max={np.max(feature):.3f}, "
+            f"mean={np.mean(feature):.3f}, "
+            f"std={np.std(feature):.3f}",
+            flush=True,
+        )
+
+    print("=" * 55, flush=True)
+
+
+def predict_meander(image, strokes, p_static, loaded_models):
+
+    model, scaler = loaded_models
+
+    sequence = np.asarray(create_sequence(strokes), dtype=np.float32)
+
+    if sequence.shape != (SEQUENCE_LENGTH, INPUT_CHANNELS):
+        raise ValueError(
+            f"Unexpected Meander sequence shape: {sequence.shape}; expected (128, 9)."
+        )
+
+    if not np.all(np.isfinite(sequence)):
+        raise ValueError("Meander sequence contains NaN or infinite values.")
+
+    _print_feature_diagnostics(sequence, "MEANDER RAW KINEMATIC DIAGNOSTIC")
+
+    scaled_sequence = np.asarray(
+        scaler.transform(sequence), dtype=np.float32
+    )
+
+    if not np.all(np.isfinite(scaled_sequence)):
+        raise ValueError(
+            "Scaled Meander sequence contains NaN or infinite values."
+        )
+
+    _print_feature_diagnostics(
+        scaled_sequence, "MEANDER SCALED KINEMATIC DIAGNOSTIC"
+    )
+
+    tensor = torch.tensor(
+        scaled_sequence, dtype=torch.float32
+    ).unsqueeze(0).to(DEVICE)
+
+    with torch.inference_mode():
+        logits = model(tensor)
+        logit_value = float(logits.item())
+        p_kinematic = float(torch.sigmoid(logits).item())
+
+    print("\n========== MEANDER PREDICTION ==========", flush=True)
+    print("Raw kinematic logit:", logit_value, flush=True)
+    print("Kinematic probability:", p_kinematic, flush=True)
+    print("=" * 45, flush=True)
+
+    fusion = select_dynamic_weights(p_kinematic, float(p_static))
+
+    probability = fusion["fused_probability"]
+    inconclusive = fusion["inconclusive"]
+
+    prediction = (
+        "inconclusive"
+        if inconclusive
+        else ("parkinson" if probability >= 0.5 else "healthy")
+    )
+
+    print("\n========== MEANDER FUSION RESULT ==========", flush=True)
+    print(
+        {
+            "static_probability": float(p_static),
+            "kinematic_probability": p_kinematic,
+            "fused_probability": probability,
+            "prediction": prediction,
+            "model_disagreement": fusion["model_disagreement"],
+            "inconclusive": inconclusive,
+            "status": fusion["status"],
+            "kinematic_weight": fusion["kinematic_weight"],
+            "static_weight": fusion["static_weight"],
+        },
+        flush=True,
+    )
+    print("=" * 48, flush=True)
+
+    return {
+        "p_static": float(p_static),
+        "p_kinematic": p_kinematic,
+        "probability": probability,
+        "prediction": prediction,
+        "confidence": max(probability, 1.0 - probability),
+        "weight_comparison": compare_task_weights(
+            p_kinematic, float(p_static)
+        ),
+        "selected_kinematic_weight": fusion["kinematic_weight"],
+        "selected_static_weight": fusion["static_weight"],
+        "kinematic_confidence": fusion["kinematic_confidence"],
+        "static_confidence": fusion["static_confidence"],
+        "fusion_method": fusion["weight_selection_method"],
+        "status": fusion["status"],
+        "model_disagreement": fusion["model_disagreement"],
+        "inconclusive": inconclusive,
+    }
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\fusion\spiral_model_inference.py ==========
+
+from pathlib import Path
+import json
+
+import joblib
+import numpy as np
+import torch
+import torch.nn as nn
+
+from PIL import Image
+from torchvision import models, transforms
+
+from ml.fusion.weight_comparison import compare_task_weights
+from ml.fusion.drawing_task_fusion import select_dynamic_weights
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+IMAGE_CHECKPOINT = (
+    ROOT / "ml/experiments/image_model_comparison/drawing_spiral_convnext_tiny.pt"
+)
+
+MODEL_DIR = ROOT / "ml/models/three_task_deep_comparison/spiral"
+
+SCALER_PATH = MODEL_DIR / "sequence_scaler.joblib"
+SELECTED_MODEL_PATH = MODEL_DIR / "selected_model.json"
+
+DEVICE = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+
+SEQUENCE_LENGTH = 128
+INPUT_CHANNELS = 9
+HIDDEN_SIZE = 32
+DROPOUT = 0.30
+
+SUPPORTED_ARCHITECTURES = [
+    "LSTM",
+    "BiLSTM",
+    "GRU",
+    "1D-CNN",
+    "CNN-LSTM",
+    "CNN-BiGRU",
+]
+
+FEATURE_NAMES = [
+    "x_norm",
+    "y_norm",
+    "vx",
+    "vy",
+    "ax",
+    "ay",
+    "jx",
+    "jy",
+    "log_duration",
+]
+
+
+# ============================================================
+# KINEMATIC MODEL
+# ============================================================
+
+class KinematicModel(nn.Module):
+
+    def __init__(
+        self,
+        architecture,
+        input_channels=INPUT_CHANNELS,
+        hidden_size=HIDDEN_SIZE,
+        dropout=DROPOUT,
+    ):
+        super().__init__()
+
+        self.architecture = architecture
+
+        if architecture == "LSTM":
+
+            self.encoder = nn.LSTM(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True,
+            )
+
+            output_size = hidden_size
+
+        elif architecture == "BiLSTM":
+
+            self.encoder = nn.LSTM(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True,
+                bidirectional=True,
+            )
+
+            output_size = hidden_size * 2
+
+        elif architecture == "GRU":
+
+            self.encoder = nn.GRU(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True,
+            )
+
+            output_size = hidden_size
+
+        elif architecture == "1D-CNN":
+
+            self.encoder = nn.Sequential(
+                nn.Conv1d(
+                    input_channels,
+                    32,
+                    kernel_size=5,
+                    padding=2,
+                ),
+                nn.BatchNorm1d(32),
+                nn.ReLU(),
+                nn.MaxPool1d(2),
+                nn.Conv1d(
+                    32,
+                    64,
+                    kernel_size=3,
+                    padding=1,
+                ),
+                nn.BatchNorm1d(64),
+                nn.ReLU(),
+                nn.AdaptiveAvgPool1d(1),
+                nn.Flatten(),
+            )
+
+            output_size = 64
+
+        elif architecture in ["CNN-LSTM", "CNN-BiGRU"]:
+
+            self.cnn = nn.Sequential(
+                nn.Conv1d(
+                    input_channels,
+                    32,
+                    kernel_size=5,
+                    padding=2,
+                ),
+                nn.ReLU(),
+                nn.MaxPool1d(2),
+                nn.Conv1d(
+                    32,
+                    64,
+                    kernel_size=3,
+                    padding=1,
+                ),
+                nn.ReLU(),
+            )
+
+            if architecture == "CNN-LSTM":
+
+                self.rnn = nn.LSTM(
+                    input_size=64,
+                    hidden_size=hidden_size,
+                    batch_first=True,
+                )
+
+                output_size = hidden_size
+
+            else:
+
+                self.rnn = nn.GRU(
+                    input_size=64,
+                    hidden_size=hidden_size,
+                    batch_first=True,
+                    bidirectional=True,
+                )
+
+                output_size = hidden_size * 2
+
+        else:
+
+            raise ValueError(
+                f"Unsupported architecture: {architecture}"
+            )
+
+        self.classifier = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(output_size, 16),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(16, 1),
+        )
+
+    def forward(self, x):
+
+        if self.architecture in ["LSTM", "BiLSTM", "GRU"]:
+
+            _, state = self.encoder(x)
+
+            hidden = (
+                state[0]
+                if isinstance(state, tuple)
+                else state
+            )
+
+            if self.architecture == "BiLSTM":
+
+                features = torch.cat(
+                    [hidden[-2], hidden[-1]],
+                    dim=1,
+                )
+
+            else:
+
+                features = hidden[-1]
+
+        elif self.architecture == "1D-CNN":
+
+            features = self.encoder(
+                x.transpose(1, 2)
+            )
+
+        else:
+
+            features = self.cnn(
+                x.transpose(1, 2)
+            )
+
+            features = features.transpose(1, 2)
+
+            _, state = self.rnn(features)
+
+            hidden = (
+                state[0]
+                if isinstance(state, tuple)
+                else state
+            )
+
+            if self.architecture == "CNN-BiGRU":
+
+                features = torch.cat(
+                    [hidden[-2], hidden[-1]],
+                    dim=1,
+                )
+
+            else:
+
+                features = hidden[-1]
+
+        return self.classifier(features).squeeze(-1)
+
+
+# ============================================================
+# SEQUENCE CREATION
+# ============================================================
+
+def create_sequence(strokes):
+    """Convert frontend strokes into a 128 x 9 trajectory sequence."""
+
+    points = []
+
+    for stroke in strokes:
+
+        if not isinstance(stroke, list):
+            continue
+
+        for point in stroke:
+
+            if not isinstance(point, dict):
+                continue
+
+            try:
+
+                points.append((
+                    float(point["x"]),
+                    float(point["y"]),
+                    float(point["t"]),
+                ))
+
+            except (KeyError, TypeError, ValueError):
+
+                continue
+
+    arr = np.asarray(
+        points,
+        dtype=np.float64,
+    )
+
+    if arr.ndim != 2 or arr.shape[1] != 3:
+        raise ValueError(
+            "Invalid drawing trajectory."
+        )
+
+    arr = arr[
+        np.isfinite(arr).all(axis=1)
+    ]
+
+    if len(arr) < 3:
+        raise ValueError(
+            "At least three valid drawing points are required."
+        )
+
+    keep = []
+    previous_time = -np.inf
+
+    for i, timestamp in enumerate(arr[:, 2]):
+
+        if timestamp > previous_time:
+
+            keep.append(i)
+            previous_time = timestamp
+
+    arr = arr[keep]
+
+    if len(arr) < 3:
+        raise ValueError(
+            "Fewer than three strictly increasing timestamps."
+        )
+
+    x, y, t = arr[:, 0], arr[:, 1], arr[:, 2]
+
+    time_seconds = (
+        t - t[0]
+    ) / 1000.0
+
+    duration_seconds = float(
+        time_seconds[-1]
+    )
+
+    if duration_seconds <= 0:
+        raise ValueError(
+            "Drawing duration must be positive."
+        )
+
+    center_x = (
+        x.max() + x.min()
+    ) / 2.0
+
+    center_y = (
+        y.max() + y.min()
+    ) / 2.0
+
+    diagonal = np.sqrt(
+        (x.max() - x.min()) ** 2
+        + (y.max() - y.min()) ** 2
+    )
+
+    if diagonal <= 1e-8:
+        diagonal = 1.0
+
+    x_norm = (
+        x - center_x
+    ) / diagonal
+
+    y_norm = (
+        y - center_y
+    ) / diagonal
+
+    target_time = np.linspace(
+        0.0,
+        duration_seconds,
+        SEQUENCE_LENGTH,
+    )
+
+    x_uniform = np.interp(
+        target_time,
+        time_seconds,
+        x_norm,
+    )
+
+    y_uniform = np.interp(
+        target_time,
+        time_seconds,
+        y_norm,
+    )
+
+    dt = target_time[1] - target_time[0]
+
+    if dt <= 0:
+        raise ValueError(
+            "Invalid resampled time interval."
+        )
+
+    vx = np.gradient(
+        x_uniform,
+        dt,
+    )
+
+    vy = np.gradient(
+        y_uniform,
+        dt,
+    )
+
+    ax = np.gradient(
+        vx,
+        dt,
+    )
+
+    ay = np.gradient(
+        vy,
+        dt,
+    )
+
+    jx = np.gradient(
+        ax,
+        dt,
+    )
+
+    jy = np.gradient(
+        ay,
+        dt,
+    )
+
+    duration_channel = np.full(
+        SEQUENCE_LENGTH,
+        np.log1p(duration_seconds),
+        dtype=np.float64,
+    )
+
+    sequence = np.column_stack([
+        x_uniform,
+        y_uniform,
+        vx,
+        vy,
+        ax,
+        ay,
+        jx,
+        jy,
+        duration_channel,
+    ])
+
+    sequence = np.nan_to_num(
+        sequence,
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+
+    return sequence.astype(
+        np.float32
+    )
+
+
+# ============================================================
+# MODEL LOADING
+# ============================================================
+
+def load_spiral_models():
+
+    for path in (
+        IMAGE_CHECKPOINT,
+        SCALER_PATH,
+        SELECTED_MODEL_PATH,
+    ):
+
+        if not path.exists():
+
+            raise FileNotFoundError(
+                f"Required Spiral model file not found: {path}"
+            )
+
+    image_checkpoint = torch.load(
+        IMAGE_CHECKPOINT,
+        map_location=DEVICE,
+        weights_only=False,
+    )
+
+    image_model = models.convnext_tiny(
+        weights=None
+    )
+
+    image_model.classifier[2] = nn.Linear(
+        image_model.classifier[2].in_features,
+        2,
+    )
+
+    image_model.load_state_dict(
+        image_checkpoint["state_dict"]
+    )
+
+    image_model.to(DEVICE).eval()
+
+    with open(
+        SELECTED_MODEL_PATH,
+        "r",
+        encoding="utf-8",
+    ) as file:
+
+        selected_info = json.load(file)
+
+    architecture = selected_info.get(
+        "selected_architecture"
+    )
+
+    if architecture not in SUPPORTED_ARCHITECTURES:
+
+        raise ValueError(
+            f"Invalid selected Spiral architecture: {architecture}"
+        )
+
+    checkpoint_name = (
+        f"{architecture.replace('-', '_')}_best.pt"
+    )
+
+    config_name = (
+        f"{architecture.replace('-', '_')}_config.json"
+    )
+
+    checkpoint_path = MODEL_DIR / checkpoint_name
+    config_path = MODEL_DIR / config_name
+
+    for path in (
+        checkpoint_path,
+        config_path,
+    ):
+
+        if not path.exists():
+
+            raise FileNotFoundError(
+                f"Selected Spiral model file not found: {path}"
+            )
+
+    with open(
+        config_path,
+        "r",
+        encoding="utf-8",
+    ) as file:
+
+        config = json.load(file)
+
+    if config.get("task") != "spiral":
+
+        raise ValueError(
+            "Selected model configuration is not for Spiral."
+        )
+
+    if config.get("architecture") != architecture:
+
+        raise ValueError(
+            "Selected architecture does not match model configuration."
+        )
+
+    if (
+        config.get("input_channels") != INPUT_CHANNELS
+        or config.get("sequence_length") != SEQUENCE_LENGTH
+    ):
+
+        raise ValueError(
+            "Unexpected Spiral sequence configuration."
+        )
+
+    kinematic_model = KinematicModel(
+        architecture=architecture,
+        input_channels=config["input_channels"],
+        hidden_size=config["hidden_size"],
+        dropout=config["dropout"],
+    )
+
+    try:
+
+        kinematic_state = torch.load(
+            checkpoint_path,
+            map_location=DEVICE,
+            weights_only=True,
+        )
+
+    except TypeError:
+
+        kinematic_state = torch.load(
+            checkpoint_path,
+            map_location=DEVICE,
+        )
+
+    kinematic_model.load_state_dict(
+        kinematic_state
+    )
+
+    kinematic_model.to(DEVICE).eval()
+
+    scaler = joblib.load(
+        SCALER_PATH
+    )
+
+    print(
+        "\n[SPIRAL] Models loaded successfully.",
+        flush=True,
+    )
+
+    print(
+        "Selected kinematic architecture:",
+        architecture,
+        flush=True,
+    )
+
+    print(
+        "Kinematic checkpoint:",
+        checkpoint_path.name,
+        flush=True,
+    )
+
+    return {
+        "image_model": image_model,
+        "kinematic_model": kinematic_model,
+        "scaler": scaler,
+        "selected_architecture": architecture,
+        "device": DEVICE,
+    }
+
+
+# ============================================================
+# STATIC IMAGE PREDICTION
+# ============================================================
+
+def predict_static(image_model, image, device):
+    """Return Parkinson's probability from the static image model."""
+
+    if isinstance(image, (str, Path)):
+        image = Image.open(image).convert("RGB")
+
+    elif not isinstance(image, Image.Image):
+        raise TypeError(
+            "Spiral image must be a PIL Image or image path."
+        )
+
+    else:
+        image = image.convert("RGB")
+
+    transform = transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+        transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225],
+        ),
+    ])
+
+    image_tensor = transform(
+        image
+    ).unsqueeze(0).to(device)
+
+    with torch.inference_mode():
+
+        logits = image_model(
+            image_tensor
+        )
+
+        probabilities = torch.softmax(
+            logits,
+            dim=1,
+        )
+
+    # Existing class order: healthy, parkinson
+    return float(
+        probabilities[0, 1].item()
+    )
+
+
+# ============================================================
+# KINEMATIC PREDICTION
+# ============================================================
+
+def predict_kinematic(
+    kinematic_model,
+    sequence,
+    scaler,
+    device,
+):
+    """Return Parkinson's probability from the trajectory model."""
+
+    sequence = np.asarray(
+        sequence,
+        dtype=np.float32,
+    )
+
+    if sequence.shape != (
+        SEQUENCE_LENGTH,
+        INPUT_CHANNELS,
+    ):
+
+        raise ValueError(
+            f"Expected sequence shape "
+            f"({SEQUENCE_LENGTH}, {INPUT_CHANNELS}), "
+            f"received {sequence.shape}"
+        )
+
+    scaled_sequence = scaler.transform(
+        sequence
+    )
+
+    sequence_tensor = torch.as_tensor(
+        scaled_sequence,
+        dtype=torch.float32,
+    ).unsqueeze(0).to(device)
+
+    with torch.inference_mode():
+
+        logits = kinematic_model(
+            sequence_tensor
+        )
+
+        probability = torch.sigmoid(
+            logits
+        )[0].item()
+
+    return float(probability)
+
+
+# ============================================================
+# SPIRAL FUSION PREDICTION
+# ============================================================
+
+def predict_spiral(
+    image,
+    strokes,
+    loaded_models,
+):
+    """
+    Predict Spiral screening estimate using cached models.
+
+    Preserves the three-argument interface used by ml/app.py.
+    """
+
+    image_model = loaded_models["image_model"]
+    kinematic_model = loaded_models["kinematic_model"]
+    scaler = loaded_models["scaler"]
+
+    device = loaded_models.get(
+        "device",
+        DEVICE,
+    )
+
+    # Create trajectory sequence
+    sequence = create_sequence(
+        strokes
+    )
+
+    # Static image prediction
+    p_static = predict_static(
+        image_model,
+        image,
+        device,
+    )
+
+    # Kinematic prediction
+    p_kinematic = predict_kinematic(
+        kinematic_model,
+        sequence,
+        scaler,
+        device,
+    )
+
+    # Compare model predictions
+    weight_results = compare_task_weights(
+        p_kinematic,
+        p_static,
+    )
+
+    # Dynamic fusion
+    dynamic_result = select_dynamic_weights(
+        p_kinematic,
+        p_static,
+    )
+
+    fused_probability = float(
+        dynamic_result["fused_probability"]
+    )
+
+    model_disagreement = float(
+        dynamic_result["model_disagreement"]
+    )
+
+    high_disagreement = bool(
+        dynamic_result["high_disagreement"]
+    )
+
+    # Preserve the existing binary classification threshold
+    prediction = (
+        "parkinson"
+        if fused_probability >= 0.5
+        else "healthy"
+    )
+
+    confidence = max(
+        fused_probability,
+        1.0 - fused_probability,
+    )
+
+    # Return fields expected by ml/app.py
+    return {
+        "prediction": prediction,
+        "probability": fused_probability,
+        "confidence": confidence,
+
+        "p_static": p_static,
+        "p_kinematic": p_kinematic,
+
+        "static_confidence": max(
+            p_static,
+            1.0 - p_static,
+        ),
+
+        "kinematic_confidence": max(
+            p_kinematic,
+            1.0 - p_kinematic,
+        ),
+
+        "weight_comparison": weight_results,
+
+        "selected_kinematic_weight": float(dynamic_result["kinematic_weight"]),
+        "selected_static_weight": float(dynamic_result["static_weight"]),
+        "fusion_method": dynamic_result["weight_selection_method"],
+
+        "model_disagreement": model_disagreement,
+        "high_disagreement": high_disagreement,
+
+        # Binary result is returned; disagreement remains a warning.
+        "inconclusive": False,
+        "status": "available",
+    }
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\fusion\weight_comparison.py ==========
+from ml.fusion.drawing_task_fusion import fuse_task_probability
+
+
+def compare_task_weights(p_kinematic, p_static):
+    """Compare all 11 percentage weight combinations."""
+
+    results = []
+
+    for kinematic_percent in range(0, 101, 10):
+        static_percent = 100 - kinematic_percent
+
+        probability = fuse_task_probability(
+            p_kinematic,
+            p_static,
+            kinematic_percent / 100
+        )
+
+        results.append({
+            "kinematic_weight": f"{kinematic_percent}%",
+            "static_weight": f"{static_percent}%",
+            "fused_probability": round(probability, 6)
+        })
+
+    return results
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\kinematics\splits\participant_split_manifest.csv ==========
+participant_id,label,source_file,data_origin,split
+029_HC_SPIR_R,HC,029_HC_SPIR_R_processed.csv,real,test
+037_HC_SPIR_R,HC,037_HC_SPIR_R_processed.csv,real,test
+047_HC_SPIR_R,HC,047_HC_SPIR_R_processed.csv,real,test
+053_HC_SPIR_R,HC,053_HC_SPIR_R_processed.csv,real,test
+054_HC_SPIR_R,HC,054_HC_SPIR_R_processed.csv,real,test
+001_PD_SPIR_R,PD,001_PD_SPIR_R_processed.csv,real,test
+004_PD_SPIR_R,PD,004_PD_SPIR_R_processed.csv,real,test
+021_PD_SPIR_R,PD,021_PD_SPIR_R_processed.csv,real,test
+024_PD_SPIR_R,PD,024_PD_SPIR_R_processed.csv,real,test
+030_HC_SPIR_R,HC,030_HC_SPIR_R_processed.csv,real,train
+031_HC_SPIR_R,HC,031_HC_SPIR_R_processed.csv,real,train
+032_HC_SPIR_R,HC,032_HC_SPIR_R_processed.csv,real,train
+033_HC_SPIR_R,HC,033_HC_SPIR_R_processed.csv,real,train
+035_HC_SPIR_R,HC,035_HC_SPIR_R_processed.csv,real,train
+036_HC_SPIR_R,HC,036_HC_SPIR_R_processed.csv,real,train
+038_HC_SPIR_R,HC,038_HC_SPIR_R_processed.csv,real,train
+040_HC_SPIR_R,HC,040_HC_SPIR_R_processed.csv,real,train
+041_HC_SPIR_R,HC,041_HC_SPIR_R_processed.csv,real,train
+043_HC_SPIR_R,HC,043_HC_SPIR_R_processed.csv,real,train
+044_HC_SPIR_R,HC,044_HC_SPIR_R_processed.csv,real,train
+045_HC_SPIR_R,HC,045_HC_SPIR_R_processed.csv,real,train
+046_HC_SPIR_R,HC,046_HC_SPIR_R_processed.csv,real,train
+048_HC_SPIR_R,HC,048_HC_SPIR_R_processed.csv,real,train
+049_HC_SPIR_R,HC,049_HC_SPIR_R_processed.csv,real,train
+050_HC_SPIR_R,HC,050_HC_SPIR_R_processed.csv,real,train
+052_HC_SPIR_R,HC,052_HC_SPIR_R_processed.csv,real,train
+055_HC_SPIR_R,HC,055_HC_SPIR_R_processed.csv,real,train
+056_HC_SPIR_R,HC,056_HC_SPIR_R_processed.csv,real,train
+057_HC_SPIR_R,HC,057_HC_SPIR_R_processed.csv,real,train
+058_HC_SPIR_R,HC,058_HC_SPIR_R_processed.csv,real,train
+002_PD_SPIR_R,PD,002_PD_SPIR_R_processed.csv,real,train
+003_PD_SPIR_R,PD,003_PD_SPIR_R_processed.csv,real,train
+006_PD_SPIR_R,PD,006_PD_SPIR_R_processed.csv,real,train
+007_PD_SPIR_R,PD,007_PD_SPIR_R_processed.csv,real,train
+010_PD_SPIR_R,PD,010_PD_SPIR_R_processed.csv,real,train
+011_PD_SPIR_R,PD,011_PD_SPIR_R_processed.csv,real,train
+012_PD_SPIR_R,PD,012_PD_SPIR_R_processed.csv,real,train
+013_PD_SPIR_R,PD,013_PD_SPIR_R_processed.csv,real,train
+014_PD_SPIR_R,PD,014_PD_SPIR_R_processed.csv,real,train
+015_PD_SPIR_R,PD,015_PD_SPIR_R_processed.csv,real,train
+016_PD_SPIR_R,PD,016_PD_SPIR_R_processed.csv,real,train
+017_PD_SPIR_R,PD,017_PD_SPIR_R_processed.csv,real,train
+018_PD_SPIR_R,PD,018_PD_SPIR_R_processed.csv,real,train
+019_PD_SPIR_R,PD,019_PD_SPIR_R_processed.csv,real,train
+020_PD_SPIR_R,PD,020_PD_SPIR_R_processed.csv,real,train
+022_PD_SPIR_R,PD,022_PD_SPIR_R_processed.csv,real,train
+025_PD_SPIR_R,PD,025_PD_SPIR_R_processed.csv,real,train
+026_PD_SPIR_R,PD,026_PD_SPIR_R_processed.csv,real,train
+027_PD_SPIR_R,PD,027_PD_SPIR_R_processed.csv,real,train
+028_PD_SPIR_R,PD,028_PD_SPIR_R_processed.csv,real,train
+034_HC_SPIR_R,HC,034_HC_SPIR_R_processed.csv,real,validation
+039_HC_SPIR_R,HC,039_HC_SPIR_R_processed.csv,real,validation
+042_HC_SPIR_R,HC,042_HC_SPIR_R_processed.csv,real,validation
+051_HC_SPIR_R,HC,051_HC_SPIR_R_processed.csv,real,validation
+005_PD_SPIR_R,PD,005_PD_SPIR_R_processed.csv,real,validation
+008_PD_SPIR_R,PD,008_PD_SPIR_R_processed.csv,real,validation
+009_PD_SPIR_R,PD,009_PD_SPIR_R_processed.csv,real,validation
+023_PD_SPIR_R,PD,023_PD_SPIR_R_processed.csv,real,validation
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\kinematics\splits\three_task_dataset_manifest.csv ==========
+participant_id,label,split,task,file_path,data_origin,file_exists
+029_HC_SPIR_R,HC,test,spiral,ml\kinematics\processed_trajectories\029_HC_SPIR_R_processed.csv,original,True
+029_HC_SPIR_R,HC,test,circle,ml\kinematics\synthetic_circle\healthy\029_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+029_HC_SPIR_R,HC,test,meander,ml\kinematics\synthetic_meander\healthy\029_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+037_HC_SPIR_R,HC,test,spiral,ml\kinematics\processed_trajectories\037_HC_SPIR_R_processed.csv,original,True
+037_HC_SPIR_R,HC,test,circle,ml\kinematics\synthetic_circle\healthy\037_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+037_HC_SPIR_R,HC,test,meander,ml\kinematics\synthetic_meander\healthy\037_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+047_HC_SPIR_R,HC,test,spiral,ml\kinematics\processed_trajectories\047_HC_SPIR_R_processed.csv,original,True
+047_HC_SPIR_R,HC,test,circle,ml\kinematics\synthetic_circle\healthy\047_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+047_HC_SPIR_R,HC,test,meander,ml\kinematics\synthetic_meander\healthy\047_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+053_HC_SPIR_R,HC,test,spiral,ml\kinematics\processed_trajectories\053_HC_SPIR_R_processed.csv,original,True
+053_HC_SPIR_R,HC,test,circle,ml\kinematics\synthetic_circle\healthy\053_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+053_HC_SPIR_R,HC,test,meander,ml\kinematics\synthetic_meander\healthy\053_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+054_HC_SPIR_R,HC,test,spiral,ml\kinematics\processed_trajectories\054_HC_SPIR_R_processed.csv,original,True
+054_HC_SPIR_R,HC,test,circle,ml\kinematics\synthetic_circle\healthy\054_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+054_HC_SPIR_R,HC,test,meander,ml\kinematics\synthetic_meander\healthy\054_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+001_PD_SPIR_R,PD,test,spiral,ml\kinematics\processed_trajectories\001_PD_SPIR_R_processed.csv,original,True
+001_PD_SPIR_R,PD,test,circle,ml\kinematics\synthetic_circle\parkinson\001_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+001_PD_SPIR_R,PD,test,meander,ml\kinematics\synthetic_meander\parkinson\001_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+004_PD_SPIR_R,PD,test,spiral,ml\kinematics\processed_trajectories\004_PD_SPIR_R_processed.csv,original,True
+004_PD_SPIR_R,PD,test,circle,ml\kinematics\synthetic_circle\parkinson\004_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+004_PD_SPIR_R,PD,test,meander,ml\kinematics\synthetic_meander\parkinson\004_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+021_PD_SPIR_R,PD,test,spiral,ml\kinematics\processed_trajectories\021_PD_SPIR_R_processed.csv,original,True
+021_PD_SPIR_R,PD,test,circle,ml\kinematics\synthetic_circle\parkinson\021_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+021_PD_SPIR_R,PD,test,meander,ml\kinematics\synthetic_meander\parkinson\021_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+024_PD_SPIR_R,PD,test,spiral,ml\kinematics\processed_trajectories\024_PD_SPIR_R_processed.csv,original,True
+024_PD_SPIR_R,PD,test,circle,ml\kinematics\synthetic_circle\parkinson\024_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+024_PD_SPIR_R,PD,test,meander,ml\kinematics\synthetic_meander\parkinson\024_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+030_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\030_HC_SPIR_R_processed.csv,original,True
+030_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\030_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+030_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\030_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+031_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\031_HC_SPIR_R_processed.csv,original,True
+031_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\031_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+031_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\031_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+032_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\032_HC_SPIR_R_processed.csv,original,True
+032_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\032_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+032_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\032_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+033_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\033_HC_SPIR_R_processed.csv,original,True
+033_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\033_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+033_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\033_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+035_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\035_HC_SPIR_R_processed.csv,original,True
+035_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\035_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+035_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\035_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+036_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\036_HC_SPIR_R_processed.csv,original,True
+036_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\036_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+036_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\036_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+038_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\038_HC_SPIR_R_processed.csv,original,True
+038_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\038_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+038_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\038_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+040_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\040_HC_SPIR_R_processed.csv,original,True
+040_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\040_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+040_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\040_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+041_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\041_HC_SPIR_R_processed.csv,original,True
+041_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\041_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+041_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\041_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+043_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\043_HC_SPIR_R_processed.csv,original,True
+043_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\043_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+043_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\043_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+044_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\044_HC_SPIR_R_processed.csv,original,True
+044_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\044_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+044_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\044_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+045_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\045_HC_SPIR_R_processed.csv,original,True
+045_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\045_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+045_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\045_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+046_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\046_HC_SPIR_R_processed.csv,original,True
+046_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\046_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+046_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\046_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+048_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\048_HC_SPIR_R_processed.csv,original,True
+048_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\048_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+048_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\048_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+049_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\049_HC_SPIR_R_processed.csv,original,True
+049_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\049_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+049_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\049_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+050_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\050_HC_SPIR_R_processed.csv,original,True
+050_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\050_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+050_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\050_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+052_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\052_HC_SPIR_R_processed.csv,original,True
+052_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\052_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+052_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\052_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+055_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\055_HC_SPIR_R_processed.csv,original,True
+055_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\055_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+055_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\055_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+056_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\056_HC_SPIR_R_processed.csv,original,True
+056_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\056_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+056_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\056_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+057_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\057_HC_SPIR_R_processed.csv,original,True
+057_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\057_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+057_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\057_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+058_HC_SPIR_R,HC,train,spiral,ml\kinematics\processed_trajectories\058_HC_SPIR_R_processed.csv,original,True
+058_HC_SPIR_R,HC,train,circle,ml\kinematics\synthetic_circle\healthy\058_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+058_HC_SPIR_R,HC,train,meander,ml\kinematics\synthetic_meander\healthy\058_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+002_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\002_PD_SPIR_R_processed.csv,original,True
+002_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\002_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+002_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\002_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+003_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\003_PD_SPIR_R_processed.csv,original,True
+003_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\003_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+003_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\003_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+006_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\006_PD_SPIR_R_processed.csv,original,True
+006_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\006_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+006_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\006_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+007_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\007_PD_SPIR_R_processed.csv,original,True
+007_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\007_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+007_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\007_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+010_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\010_PD_SPIR_R_processed.csv,original,True
+010_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\010_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+010_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\010_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+011_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\011_PD_SPIR_R_processed.csv,original,True
+011_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\011_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+011_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\011_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+012_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\012_PD_SPIR_R_processed.csv,original,True
+012_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\012_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+012_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\012_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+013_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\013_PD_SPIR_R_processed.csv,original,True
+013_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\013_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+013_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\013_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+014_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\014_PD_SPIR_R_processed.csv,original,True
+014_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\014_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+014_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\014_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+015_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\015_PD_SPIR_R_processed.csv,original,True
+015_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\015_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+015_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\015_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+016_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\016_PD_SPIR_R_processed.csv,original,True
+016_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\016_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+016_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\016_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+017_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\017_PD_SPIR_R_processed.csv,original,True
+017_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\017_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+017_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\017_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+018_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\018_PD_SPIR_R_processed.csv,original,True
+018_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\018_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+018_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\018_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+019_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\019_PD_SPIR_R_processed.csv,original,True
+019_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\019_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+019_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\019_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+020_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\020_PD_SPIR_R_processed.csv,original,True
+020_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\020_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+020_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\020_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+022_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\022_PD_SPIR_R_processed.csv,original,True
+022_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\022_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+022_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\022_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+025_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\025_PD_SPIR_R_processed.csv,original,True
+025_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\025_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+025_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\025_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+026_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\026_PD_SPIR_R_processed.csv,original,True
+026_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\026_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+026_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\026_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+027_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\027_PD_SPIR_R_processed.csv,original,True
+027_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\027_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+027_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\027_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+028_PD_SPIR_R,PD,train,spiral,ml\kinematics\processed_trajectories\028_PD_SPIR_R_processed.csv,original,True
+028_PD_SPIR_R,PD,train,circle,ml\kinematics\synthetic_circle\parkinson\028_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+028_PD_SPIR_R,PD,train,meander,ml\kinematics\synthetic_meander\parkinson\028_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+034_HC_SPIR_R,HC,validation,spiral,ml\kinematics\processed_trajectories\034_HC_SPIR_R_processed.csv,original,True
+034_HC_SPIR_R,HC,validation,circle,ml\kinematics\synthetic_circle\healthy\034_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+034_HC_SPIR_R,HC,validation,meander,ml\kinematics\synthetic_meander\healthy\034_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+039_HC_SPIR_R,HC,validation,spiral,ml\kinematics\processed_trajectories\039_HC_SPIR_R_processed.csv,original,True
+039_HC_SPIR_R,HC,validation,circle,ml\kinematics\synthetic_circle\healthy\039_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+039_HC_SPIR_R,HC,validation,meander,ml\kinematics\synthetic_meander\healthy\039_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+042_HC_SPIR_R,HC,validation,spiral,ml\kinematics\processed_trajectories\042_HC_SPIR_R_processed.csv,original,True
+042_HC_SPIR_R,HC,validation,circle,ml\kinematics\synthetic_circle\healthy\042_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+042_HC_SPIR_R,HC,validation,meander,ml\kinematics\synthetic_meander\healthy\042_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+051_HC_SPIR_R,HC,validation,spiral,ml\kinematics\processed_trajectories\051_HC_SPIR_R_processed.csv,original,True
+051_HC_SPIR_R,HC,validation,circle,ml\kinematics\synthetic_circle\healthy\051_HC_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+051_HC_SPIR_R,HC,validation,meander,ml\kinematics\synthetic_meander\healthy\051_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+005_PD_SPIR_R,PD,validation,spiral,ml\kinematics\processed_trajectories\005_PD_SPIR_R_processed.csv,original,True
+005_PD_SPIR_R,PD,validation,circle,ml\kinematics\synthetic_circle\parkinson\005_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+005_PD_SPIR_R,PD,validation,meander,ml\kinematics\synthetic_meander\parkinson\005_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+008_PD_SPIR_R,PD,validation,spiral,ml\kinematics\processed_trajectories\008_PD_SPIR_R_processed.csv,original,True
+008_PD_SPIR_R,PD,validation,circle,ml\kinematics\synthetic_circle\parkinson\008_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+008_PD_SPIR_R,PD,validation,meander,ml\kinematics\synthetic_meander\parkinson\008_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+009_PD_SPIR_R,PD,validation,spiral,ml\kinematics\processed_trajectories\009_PD_SPIR_R_processed.csv,original,True
+009_PD_SPIR_R,PD,validation,circle,ml\kinematics\synthetic_circle\parkinson\009_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+009_PD_SPIR_R,PD,validation,meander,ml\kinematics\synthetic_meander\parkinson\009_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+023_PD_SPIR_R,PD,validation,spiral,ml\kinematics\processed_trajectories\023_PD_SPIR_R_processed.csv,original,True
+023_PD_SPIR_R,PD,validation,circle,ml\kinematics\synthetic_circle\parkinson\023_PD_SPIR_R_synthetic_circle.csv,synthetic_from_spiral,True
+023_PD_SPIR_R,PD,validation,meander,ml\kinematics\synthetic_meander\parkinson\023_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,True
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\train_drawing_experiment.py ==========
+
+"""
+Leakage-safe drawing architecture comparison for NeuroSense.
+
+Image architectures:
+- ResNet18
+- VGG16
+- VGG19
+- ResNet50
+- MobileNetV2
+- InceptionResNetV2
+- EfficientNetV2-S
+- ConvNeXt-Tiny
+
+Key properties:
+- Participant-aware train/validation/test split.
+- Identical deterministic participant splits across architectures.
+- Augmentation is applied ONLY to training images.
+- ImageNet normalization.
+- Class-weighted loss.
+- Early stopping based on validation loss.
+- Architecture-specific input image sizes.
+- Saves experiment results separately from production models.
+
+Run from the project root:
+
+python -m ml.train_drawing_experiment --task spiral --model resnet18 --epochs 30
+"""
+
+from pathlib import Path
+import argparse
+import json
+import random
+import re
+import copy
+
+import numpy as np
+from PIL import Image
+
+import torch
+import torch.nn as nn
+
+from torch.utils.data import Dataset, DataLoader
+from torchvision import models, transforms
+
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    confusion_matrix,
+    roc_auc_score,
+)
+
+
+# ============================================================
+# SETTINGS
+# ============================================================
+
+SEED = 42
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+
+BASE_DIR = Path(__file__).resolve().parent
+
+ORIGINAL_DIR = BASE_DIR / "datasets" / "drawing"
+
+AUGMENTED_DIR = (
+    BASE_DIR / "datasets" / "drawing" / "circle_augmented"
+)
+
+# Separate folder for architecture comparison experiments.
+# This does NOT overwrite production models or circle regularization results.
+MODEL_DIR = (
+    BASE_DIR / "experiments" / "image_model_comparison"
+)
+
+CLASSES = ["healthy", "parkinson"]
+
+CLASS_TO_ID = {
+    "healthy": 0,
+    "parkinson": 1,
+}
+
+BATCH_SIZE = 16
+
+LEARNING_RATE = 1e-4
+
+WEIGHT_DECAY = 1e-4
+
+PATIENCE = 6
+
+
+# ============================================================
+# PARTICIPANT ID
+# ============================================================
+
+def get_participant_id(filename):
+    """
+    Extract participant ID from filenames.
+
+    Examples:
+        ...H1...  -> H1
+        ...H12... -> H12
+        ...P3...  -> P3
+
+    Augmented files retain their original participant ID.
+    """
+
+    stem = Path(filename).stem
+
+    matches = re.findall(
+        r"([HP]\d+)",
+        stem,
+        flags=re.IGNORECASE
+    )
+
+    if matches:
+        return matches[-1].upper()
+
+    numbers = re.findall(r"\d+", stem)
+
+    if numbers:
+        return numbers[-1]
+
+    return stem
+
+
+# ============================================================
+# GET ORIGINAL IMAGES
+# ============================================================
+
+def get_original_images(task):
+
+    records = []
+
+    for class_name in CLASSES:
+
+        folder = ORIGINAL_DIR / task / class_name
+
+        if not folder.exists():
+            raise RuntimeError(
+                f"Dataset folder not found: {folder}"
+            )
+
+        for path in folder.iterdir():
+
+            if path.suffix.lower() not in [
+                ".jpg",
+                ".jpeg",
+                ".png",
+            ]:
+                continue
+
+            participant = get_participant_id(path.name)
+
+            records.append({
+                "path": path,
+                "class_name": class_name,
+                "label": CLASS_TO_ID[class_name],
+                "participant": participant,
+                "is_augmented": False,
+            })
+
+    if not records:
+        raise RuntimeError(
+            f"No images found for task: {task}"
+        )
+
+    for class_name in CLASSES:
+
+        if not any(
+            r["class_name"] == class_name
+            for r in records
+        ):
+            raise RuntimeError(
+                f"No images found for class '{class_name}' "
+                f"in task '{task}'."
+            )
+
+    return records
+
+
+# ============================================================
+# PARTICIPANT-AWARE SPLIT
+# ============================================================
+
+def split_participants(records):
+
+    participants_by_class = {}
+
+    for record in records:
+
+        class_name = record["class_name"]
+
+        if class_name not in participants_by_class:
+            participants_by_class[class_name] = set()
+
+        participants_by_class[class_name].add(
+            record["participant"]
+        )
+
+    train_participants = set()
+    val_participants = set()
+    test_participants = set()
+
+    for class_name in CLASSES:
+
+        participants = sorted(
+            participants_by_class[class_name]
+        )
+
+        random.Random(SEED).shuffle(participants)
+
+        n = len(participants)
+
+        n_train = round(n * 0.70)
+        n_val = round(n * 0.15)
+
+        train_participants.update(
+            (class_name, p)
+            for p in participants[:n_train]
+        )
+
+        val_participants.update(
+            (class_name, p)
+            for p in participants[
+                n_train:n_train + n_val
+            ]
+        )
+
+        test_participants.update(
+            (class_name, p)
+            for p in participants[
+                n_train + n_val:
+            ]
+        )
+
+    return (
+        train_participants,
+        val_participants,
+        test_participants,
+    )
+
+
+# ============================================================
+# BUILD DATASETS
+# ============================================================
+
+def build_datasets(task):
+
+    original_records = get_original_images(task)
+
+    (
+        train_participants,
+        val_participants,
+        test_participants,
+    ) = split_participants(original_records)
+
+    train_records = []
+    val_records = []
+    test_records = []
+
+    # --------------------------------------------------------
+    # ORIGINAL IMAGES
+    # --------------------------------------------------------
+
+    for record in original_records:
+
+        key = (
+            record["class_name"],
+            record["participant"],
+        )
+
+        if key in train_participants:
+            train_records.append(record)
+
+        elif key in val_participants:
+            val_records.append(record)
+
+        elif key in test_participants:
+            test_records.append(record)
+
+    # --------------------------------------------------------
+    # AUGMENTED IMAGES
+    # ONLY FOR TRAINING PARTICIPANTS
+    # --------------------------------------------------------
+
+    if task == "circle" and AUGMENTED_DIR.exists():
+
+        for class_name in CLASSES:
+
+            folder = AUGMENTED_DIR / class_name
+
+            if not folder.exists():
+                continue
+
+            for path in folder.iterdir():
+
+                if path.suffix.lower() not in [
+                    ".jpg",
+                    ".jpeg",
+                    ".png",
+                ]:
+                    continue
+
+                participant = get_participant_id(
+                    path.name
+                )
+
+                key = (
+                    class_name,
+                    participant,
+                )
+
+                if key not in train_participants:
+                    continue
+
+                # Original images are already included.
+                if "_original" in path.stem.lower():
+                    continue
+
+                train_records.append({
+                    "path": path,
+                    "class_name": class_name,
+                    "label": CLASS_TO_ID[class_name],
+                    "participant": participant,
+                    "is_augmented": True,
+                })
+
+    if not train_records or not val_records or not test_records:
+        raise RuntimeError(
+            "One of the dataset splits is empty. "
+            "Check the participant IDs and dataset folders."
+        )
+
+    return (
+        train_records,
+        val_records,
+        test_records,
+        train_participants,
+        val_participants,
+        test_participants,
+    )
+
+
+# ============================================================
+# DATASET CLASS
+# ============================================================
+
+class DrawingDataset(Dataset):
+
+    def __init__(self, records, transform=None):
+
+        self.records = records
+        self.transform = transform
+
+    def __len__(self):
+
+        return len(self.records)
+
+    def __getitem__(self, index):
+
+        record = self.records[index]
+
+        with Image.open(record["path"]) as image:
+            image = image.convert("RGB")
+
+        if self.transform:
+            image = self.transform(image)
+
+        label = record["label"]
+
+        return image, label
+
+
+# ============================================================
+# MODEL INPUT SIZE
+# ============================================================
+
+def get_image_size(model_name):
+    return 224
+
+
+# ============================================================
+# TRANSFORMS
+# ============================================================
+
+def create_transforms(image_size):
+
+    train_transform = transforms.Compose([
+
+        transforms.Resize(
+            (image_size, image_size)
+        ),
+
+        transforms.RandomRotation(5),
+
+        transforms.RandomAffine(
+            degrees=0,
+            translate=(0.03, 0.03),
+            scale=(0.97, 1.03),
+        ),
+
+        transforms.ToTensor(),
+
+        transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225],
+        ),
+    ])
+
+    eval_transform = transforms.Compose([
+
+        transforms.Resize(
+            (image_size, image_size)
+        ),
+
+        transforms.ToTensor(),
+
+        transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225],
+        ),
+    ])
+
+    return train_transform, eval_transform
+
+
+# ============================================================
+# MODEL CREATION
+# ============================================================
+
+def create_model(model_name):
+
+    model_name = model_name.lower()
+
+    print(
+        f"\nLoading pretrained architecture: {model_name}"
+    )
+
+    # --------------------------------------------------------
+    # 1. RESNET18
+    # --------------------------------------------------------
+
+    if model_name == "resnet18":
+
+        model = models.resnet18(
+            weights=models.ResNet18_Weights.DEFAULT
+        )
+
+        model.fc = nn.Linear(
+            model.fc.in_features,
+            2
+        )
+
+    # --------------------------------------------------------
+    # 2. VGG16
+    # --------------------------------------------------------
+
+    elif model_name == "vgg16":
+
+        model = models.vgg16(
+            weights=models.VGG16_Weights.DEFAULT
+        )
+
+        model.classifier[6] = nn.Linear(
+            model.classifier[6].in_features,
+            2
+        )
+
+    # --------------------------------------------------------
+    # 3. VGG19
+    # --------------------------------------------------------
+
+    elif model_name == "vgg19":
+
+        model = models.vgg19(
+            weights=models.VGG19_Weights.DEFAULT
+        )
+
+        model.classifier[6] = nn.Linear(
+            model.classifier[6].in_features,
+            2
+        )
+
+    # --------------------------------------------------------
+    # 4. RESNET50
+    # --------------------------------------------------------
+
+    elif model_name == "resnet50":
+
+        model = models.resnet50(
+            weights=models.ResNet50_Weights.DEFAULT
+        )
+
+        model.fc = nn.Linear(
+            model.fc.in_features,
+            2
+        )
+
+    # --------------------------------------------------------
+    # 5. MOBILENETV2
+    # --------------------------------------------------------
+
+    elif model_name == "mobilenet_v2":
+
+        model = models.mobilenet_v2(
+            weights=models.MobileNet_V2_Weights.DEFAULT
+        )
+
+        model.classifier[1] = nn.Linear(
+            model.classifier[1].in_features,
+            2
+        )
+
+    # --------------------------------------------------------
+    # 6. INCEPTIONRESNETV2
+    # --------------------------------------------------------
+
+    elif model_name == "inception_resnet_v2":
+
+        import timm
+
+        model = timm.create_model(
+            "inception_resnet_v2",
+            pretrained=True,
+            num_classes=2,
+        )
+
+    # --------------------------------------------------------
+    # 7. EFFICIENTNETV2-S
+    # --------------------------------------------------------
+
+    elif model_name == "efficientnet_v2_s":
+
+        model = models.efficientnet_v2_s(
+            weights=models.EfficientNet_V2_S_Weights.DEFAULT
+        )
+
+        model.classifier[1] = nn.Linear(
+            model.classifier[1].in_features,
+            2
+        )
+
+    # --------------------------------------------------------
+    # 8. CONVNEXT-TINY
+    # --------------------------------------------------------
+
+    elif model_name == "convnext_tiny":
+
+        model = models.convnext_tiny(
+            weights=models.ConvNeXt_Tiny_Weights.DEFAULT
+        )
+
+        model.classifier[2] = nn.Linear(
+            model.classifier[2].in_features,
+            2
+        )
+
+    else:
+
+        raise ValueError(
+            f"Unsupported architecture: {model_name}"
+        )
+
+    return model
+
+
+# ============================================================
+# EVALUATION
+# ============================================================
+
+def evaluate(model, loader, device):
+
+    model.eval()
+
+    y_true = []
+    y_pred = []
+    y_prob = []
+
+    total_loss = 0
+
+    criterion = nn.CrossEntropyLoss()
+
+    with torch.no_grad():
+
+        for images, labels in loader:
+
+            images = images.to(device)
+            labels = labels.to(device)
+
+            outputs = model(images)
+
+            loss = criterion(
+                outputs,
+                labels
+            )
+
+            total_loss += (
+                loss.item() * images.size(0)
+            )
+
+            probabilities = torch.softmax(
+                outputs,
+                dim=1
+            )[:, 1]
+
+            predictions = torch.argmax(
+                outputs,
+                dim=1
+            )
+
+            y_true.extend(
+                labels.cpu().numpy()
+            )
+
+            y_pred.extend(
+                predictions.cpu().numpy()
+            )
+
+            y_prob.extend(
+                probabilities.cpu().numpy()
+            )
+
+    accuracy = accuracy_score(
+        y_true,
+        y_pred
+    )
+
+    precision = precision_score(
+        y_true,
+        y_pred,
+        zero_division=0
+    )
+
+    recall = recall_score(
+        y_true,
+        y_pred,
+        zero_division=0
+    )
+
+    f1 = f1_score(
+        y_true,
+        y_pred,
+        zero_division=0
+    )
+
+    cm = confusion_matrix(
+        y_true,
+        y_pred,
+        labels=[0, 1]
+    )
+
+    try:
+
+        roc_auc = roc_auc_score(
+            y_true,
+            y_prob
+        )
+
+    except ValueError:
+
+        roc_auc = None
+
+    avg_loss = total_loss / len(y_true)
+
+    return {
+        "loss": float(avg_loss),
+        "accuracy": float(accuracy),
+        "precision": float(precision),
+        "recall": float(recall),
+        "f1": float(f1),
+        "confusion_matrix": cm.tolist(),
+        "roc_auc": (
+            float(roc_auc)
+            if roc_auc is not None
+            else None
+        ),
+        "n_test": len(y_true),
+    }
+
+
+# ============================================================
+# TRAIN
+# ============================================================
+
+def train(task, model_name, epochs):
+
+    MODEL_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    print("\n" + "=" * 60)
+    print(f"DRAWING TASK: {task.upper()}")
+    print(f"ARCHITECTURE: {model_name.upper()}")
+    print("=" * 60)
+
+    image_size = get_image_size(model_name)
+
+    print(
+        f"Input image size: {image_size} x {image_size}"
+    )
+
+    # --------------------------------------------------------
+    # BUILD DATASETS
+    # --------------------------------------------------------
+
+    (
+        train_records,
+        val_records,
+        test_records,
+        train_participants,
+        val_participants,
+        test_participants,
+    ) = build_datasets(task)
+
+    print("\nPARTICIPANT SPLIT")
+
+    print(
+        f"Train participants: {len(train_participants)}"
+    )
+
+    print(
+        f"Validation participants: {len(val_participants)}"
+    )
+
+    print(
+        f"Test participants: {len(test_participants)}"
+    )
+
+    print("\nIMAGE COUNTS")
+
+    print(
+        f"Train images: {len(train_records)}"
+    )
+
+    print(
+        f"Validation images: {len(val_records)}"
+    )
+
+    print(
+        f"Test images: {len(test_records)}"
+    )
+
+    augmented_count = sum(
+        1
+        for record in train_records
+        if record["is_augmented"]
+    )
+
+    print(
+        f"Augmented training images: {augmented_count}"
+    )
+
+    # --------------------------------------------------------
+    # TRANSFORMS
+    # --------------------------------------------------------
+
+    train_transform, eval_transform = create_transforms(
+        image_size
+    )
+
+    # --------------------------------------------------------
+    # DATASETS
+    # --------------------------------------------------------
+
+    train_dataset = DrawingDataset(
+        train_records,
+        train_transform
+    )
+
+    val_dataset = DrawingDataset(
+        val_records,
+        eval_transform
+    )
+
+    test_dataset = DrawingDataset(
+        test_records,
+        eval_transform
+    )
+
+    # --------------------------------------------------------
+    # DATA LOADERS
+    # --------------------------------------------------------
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+        num_workers=0,
+    )
+
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=0,
+    )
+
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=0,
+    )
+
+    # --------------------------------------------------------
+    # DEVICE
+    # --------------------------------------------------------
+
+    device = torch.device(
+        "cuda"
+        if torch.cuda.is_available()
+        else "cpu"
+    )
+
+    print(f"\nDevice: {device}")
+
+    # --------------------------------------------------------
+    # MODEL
+    # --------------------------------------------------------
+
+    try:
+
+        model = create_model(model_name)
+
+    except Exception as error:
+
+        raise RuntimeError(
+            f"Could not load {model_name} with pretrained weights. "
+            "Check internet access and available memory, then retry. "
+            "The experiment was stopped to avoid an unfair "
+            "comparison using random initialization."
+        ) from error
+
+    model = model.to(device)
+
+    # --------------------------------------------------------
+    # CLASS WEIGHTS
+    # --------------------------------------------------------
+
+    class_counts = np.bincount(
+        [
+            record["label"]
+            for record in train_records
+        ],
+        minlength=2
+    )
+
+    if np.any(class_counts == 0):
+
+        raise RuntimeError(
+            "A class has no training images. "
+            "Cannot calculate class weights."
+        )
+
+    weights = len(train_records) / (
+        2 * class_counts
+    )
+
+    class_weights = torch.tensor(
+        weights,
+        dtype=torch.float32
+    ).to(device)
+
+    criterion = nn.CrossEntropyLoss(
+        weight=class_weights
+    )
+
+    # --------------------------------------------------------
+    # OPTIMIZER
+    # --------------------------------------------------------
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=LEARNING_RATE,
+        weight_decay=WEIGHT_DECAY
+    )
+
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode="min",
+        factor=0.5,
+        patience=2
+    )
+
+    # --------------------------------------------------------
+    # EARLY STOPPING
+    # --------------------------------------------------------
+
+    best_val_loss = float("inf")
+
+    best_state = None
+
+    patience_counter = 0
+
+    history = []
+
+    # --------------------------------------------------------
+    # TRAINING LOOP
+    # --------------------------------------------------------
+
+    for epoch in range(1, epochs + 1):
+
+        model.train()
+
+        running_loss = 0
+
+        correct = 0
+
+        total = 0
+
+        for images, labels in train_loader:
+
+            images = images.to(device)
+            labels = labels.to(device)
+
+            optimizer.zero_grad()
+
+            outputs = model(images)
+
+            loss = criterion(
+                outputs,
+                labels
+            )
+
+            loss.backward()
+
+            optimizer.step()
+
+            running_loss += (
+                loss.item() * images.size(0)
+            )
+
+            predictions = torch.argmax(
+                outputs,
+                dim=1
+            )
+
+            correct += (
+                predictions == labels
+            ).sum().item()
+
+            total += labels.size(0)
+
+        train_loss = running_loss / total
+
+        train_accuracy = correct / total
+
+        # ----------------------------------------------------
+        # VALIDATION
+        # ----------------------------------------------------
+
+        val_metrics = evaluate(
+            model,
+            val_loader,
+            device
+        )
+
+        val_loss = val_metrics["loss"]
+
+        val_accuracy = val_metrics["accuracy"]
+
+        scheduler.step(val_loss)
+
+        print(
+            f"Epoch {epoch:02d} | "
+            f"train_loss {train_loss:.4f} | "
+            f"val_loss {val_loss:.4f} | "
+            f"train_acc {train_accuracy:.4f} | "
+            f"val_acc {val_accuracy:.4f}"
+        )
+
+        history.append({
+            "epoch": epoch,
+            "train_loss": float(train_loss),
+            "train_accuracy": float(train_accuracy),
+            "val_loss": float(val_loss),
+            "val_accuracy": float(val_accuracy),
+        })
+
+        # ----------------------------------------------------
+        # SAVE BEST VALIDATION MODEL IN MEMORY
+        # ----------------------------------------------------
+
+        if val_loss < best_val_loss:
+
+            best_val_loss = val_loss
+
+            best_state = copy.deepcopy(
+                model.state_dict()
+            )
+
+            patience_counter = 0
+
+        else:
+
+            patience_counter += 1
+
+        if patience_counter >= PATIENCE:
+
+            print(
+                f"\nEarly stopping at epoch {epoch}."
+            )
+
+            break
+
+    # --------------------------------------------------------
+    # RESTORE BEST MODEL
+    # --------------------------------------------------------
+
+    if best_state is None:
+
+        raise RuntimeError(
+            "Training did not produce a valid best model."
+        )
+
+    model.load_state_dict(best_state)
+
+    # --------------------------------------------------------
+    # FINAL TEST
+    # --------------------------------------------------------
+
+    test_metrics = evaluate(
+        model,
+        test_loader,
+        device
+    )
+
+    print("\n")
+    print("=" * 60)
+    print("FINAL TEST METRICS")
+    print("=" * 60)
+
+    print(
+        json.dumps(
+            test_metrics,
+            indent=2
+        )
+    )
+
+    # --------------------------------------------------------
+    # SAVE MODEL
+    # --------------------------------------------------------
+
+    model_path = (
+        MODEL_DIR
+        / f"drawing_{task}_{model_name}.pt"
+    )
+
+    checkpoint = {
+        "state_dict": model.state_dict(),
+        "architecture": model_name,
+        "classes": CLASSES,
+        "task": task,
+        "image_size": image_size,
+        "seed": SEED,
+        "normalization": {
+            "mean": [
+                0.485,
+                0.456,
+                0.406
+            ],
+            "std": [
+                0.229,
+                0.224,
+                0.225
+            ],
+        },
+    }
+
+    torch.save(
+        checkpoint,
+        model_path
+    )
+
+    # --------------------------------------------------------
+    # SAVE METRICS
+    # --------------------------------------------------------
+
+    metrics = {
+        **test_metrics,
+        "task": task,
+        "architecture": model_name,
+        "image_size": image_size,
+        "seed": SEED,
+        "epochs_completed": len(history),
+        "train_images": len(train_records),
+        "val_images": len(val_records),
+        "test_images": len(test_records),
+        "train_participants": len(train_participants),
+        "val_participants": len(val_participants),
+        "test_participants": len(test_participants),
+        "augmented_train_images": augmented_count,
+    }
+
+    metrics_path = (
+        MODEL_DIR
+        / f"drawing_{task}_{model_name}_metrics.json"
+    )
+
+    with open(
+        metrics_path,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            metrics,
+            file,
+            indent=2
+        )
+
+    # --------------------------------------------------------
+    # SAVE TRAINING CURVES
+    # --------------------------------------------------------
+
+    curves_path = (
+        MODEL_DIR
+        / f"drawing_{task}_{model_name}_curves.json"
+    )
+
+    with open(
+        curves_path,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            history,
+            file,
+            indent=2
+        )
+
+    print("\n" + "=" * 60)
+    print("EXPERIMENT SAVED")
+    print("=" * 60)
+
+    print(f"Model: {model_path}")
+    print(f"Metrics: {metrics_path}")
+    print(f"Curves: {curves_path}")
+
+    print("\nExperiment completed successfully.")
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+if __name__ == "__main__":
+
+    parser = argparse.ArgumentParser(
+        description="NeuroSense drawing architecture comparison"
+    )
+
+    parser.add_argument(
+        "--task",
+        choices=[
+            "spiral",
+            "circle",
+            "meander"
+        ],
+        required=True
+    )
+
+    parser.add_argument(
+        "--model",
+        choices=[
+            "resnet18",
+            "vgg16",
+            "vgg19",
+            "resnet50",
+            "mobilenet_v2",
+            "inception_resnet_v2",
+            "efficientnet_v2_s",
+            "convnext_tiny"
+        ],
+        required=True
+    )
+
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=30
+    )
+
+    args = parser.parse_args()
+
+    train(
+        args.task,
+        args.model,
+        args.epochs
+    )
+

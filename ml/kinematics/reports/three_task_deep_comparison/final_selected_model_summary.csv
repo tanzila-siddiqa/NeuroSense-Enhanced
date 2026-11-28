@@ -1,0 +1,4 @@
+task,selected_architecture,validation_weighted_score,validation_accuracy,validation_sensitivity,validation_specificity,validation_auc,validation_f1,best_epoch
+spiral,1D-CNN,0.9994427783961545,1.0,1.0,1.0,1.0,1.0,79
+circle,CNN-LSTM,0.7253866234373683,0.75,1.0,0.5,0.5625,0.8,23
+meander,1D-CNN,0.9963545325482345,1.0,1.0,1.0,1.0,1.0,65

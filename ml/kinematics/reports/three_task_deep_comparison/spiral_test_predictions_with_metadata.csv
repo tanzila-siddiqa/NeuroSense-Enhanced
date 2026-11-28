@@ -1,0 +1,10 @@
+participant_id,source_file,data_origin,task,true_label,predicted_label,predicted_probability,threshold
+029_HC_SPIR_R,ml\kinematics\processed_trajectories\029_HC_SPIR_R_processed.csv,original,spiral,0,0,0.02792660892009735,0.5
+037_HC_SPIR_R,ml\kinematics\processed_trajectories\037_HC_SPIR_R_processed.csv,original,spiral,0,0,0.006922134663909674,0.5
+047_HC_SPIR_R,ml\kinematics\processed_trajectories\047_HC_SPIR_R_processed.csv,original,spiral,0,0,0.025636516511440277,0.5
+053_HC_SPIR_R,ml\kinematics\processed_trajectories\053_HC_SPIR_R_processed.csv,original,spiral,0,0,0.2912521958351135,0.5
+054_HC_SPIR_R,ml\kinematics\processed_trajectories\054_HC_SPIR_R_processed.csv,original,spiral,0,0,0.03684113174676895,0.5
+001_PD_SPIR_R,ml\kinematics\processed_trajectories\001_PD_SPIR_R_processed.csv,original,spiral,1,1,0.8974498510360718,0.5
+004_PD_SPIR_R,ml\kinematics\processed_trajectories\004_PD_SPIR_R_processed.csv,original,spiral,1,1,0.8797121047973633,0.5
+021_PD_SPIR_R,ml\kinematics\processed_trajectories\021_PD_SPIR_R_processed.csv,original,spiral,1,1,1.0,0.5
+024_PD_SPIR_R,ml\kinematics\processed_trajectories\024_PD_SPIR_R_processed.csv,original,spiral,1,1,0.9833870530128479,0.5

@@ -1,0 +1,69 @@
+
+========== VALIDATION ==========
+
+
+--- ORIGINAL ONLY ---
+
+              precision    recall  f1-score   support
+
+          HC       0.50      0.50      0.50         4
+          PD       0.50      0.50      0.50         4
+
+    accuracy                           0.50         8
+   macro avg       0.50      0.50      0.50         8
+weighted avg       0.50      0.50      0.50         8
+
+Confusion matrix:
+[[2 2]
+ [2 2]]
+
+
+--- ORIGINAL + AUGMENTED ---
+
+              precision    recall  f1-score   support
+
+          HC       0.60      0.75      0.67         4
+          PD       0.67      0.50      0.57         4
+
+    accuracy                           0.62         8
+   macro avg       0.63      0.62      0.62         8
+weighted avg       0.63      0.62      0.62         8
+
+Confusion matrix:
+[[3 1]
+ [2 2]]
+
+
+========== TEST ==========
+
+
+--- ORIGINAL ONLY ---
+
+              precision    recall  f1-score   support
+
+          HC       0.56      1.00      0.71         5
+          PD       0.00      0.00      0.00         4
+
+    accuracy                           0.56         9
+   macro avg       0.28      0.50      0.36         9
+weighted avg       0.31      0.56      0.40         9
+
+Confusion matrix:
+[[5 0]
+ [4 0]]
+
+
+--- ORIGINAL + AUGMENTED ---
+
+              precision    recall  f1-score   support
+
+          HC       0.56      1.00      0.71         5
+          PD       0.00      0.00      0.00         4
+
+    accuracy                           0.56         9
+   macro avg       0.28      0.50      0.36         9
+weighted avg       0.31      0.56      0.40         9
+
+Confusion matrix:
+[[5 0]
+ [4 0]]

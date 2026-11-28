@@ -25,3 +25,10 @@ supabase/.temp/
 NeuroSense-voice/venv/
 NeuroSense-voice/__pycache__/
 **/venv/
+# Python virtual environments
+venv/
+venv_new/
+**/venv/
+**/venv_new/
+__pycache__/
+*.py[cod]

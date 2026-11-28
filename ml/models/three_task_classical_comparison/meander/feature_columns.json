@@ -1,0 +1,22 @@
+[
+    "duration_ms",
+    "point_count",
+    "path_length",
+    "direct_distance",
+    "straightness",
+    "mean_speed",
+    "std_speed",
+    "median_speed",
+    "p90_speed",
+    "speed_cv",
+    "mean_acceleration",
+    "std_acceleration",
+    "mean_abs_acceleration",
+    "mean_jerk",
+    "std_jerk",
+    "mean_abs_jerk",
+    "max_abs_jerk",
+    "pause_fraction",
+    "duplicate_timestamp_count",
+    "invalid_interval_count"
+]

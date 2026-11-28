@@ -1,0 +1,2 @@
+accuracy,precision,sensitivity,specificity,balanced_accuracy,roc_auc,f1_score,brier_score,brier_skill,true_negative,false_positive,false_negative,true_positive,weighted_validation_score,task,selected_architecture,test_loss,test_sample_count,evaluation_split
+1.0,1.0,1.0,1.0,1.0,1.0,1.0,0.012547983752498125,0.9874520162475019,5,0,0,4,0.9987452016247502,spiral,1D-CNN,0.07875556498765945,9,test

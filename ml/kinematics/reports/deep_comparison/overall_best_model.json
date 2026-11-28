@@ -1,0 +1,33 @@
+{
+    "selected_model": "CNN-LSTM",
+    "model_type": "Deep Learning",
+    "weighted_score": 0.9999934841913412,
+    "weighted_score_percentage": 99.99934841913412,
+    "selection_rule": "Highest weighted validation score across all 12 models. Tie-breakers: higher balanced accuracy, then lower Brier score.",
+    "weights": {
+        "sensitivity": 0.2,
+        "specificity": 0.2,
+        "balanced_accuracy": 0.15,
+        "roc_auc": 0.15,
+        "f1": 0.1,
+        "brier_score": 0.1,
+        "accuracy": 0.05,
+        "precision": 0.05
+    },
+    "sequence_length": 128,
+    "sequence_channels": [
+        "normalized_x",
+        "normalized_y",
+        "velocity_x",
+        "velocity_y",
+        "acceleration_x",
+        "acceleration_y",
+        "jerk_x",
+        "jerk_y",
+        "log_duration"
+    ],
+    "clinical_validity_established": false,
+    "joint_predictive_validity_established": false,
+    "model_path": "C:\\Users\\Tanzila\\Desktop\\App related docs\\NeuroSense project experiments\\NeuroSense-project\\ml\\models\\deep_comparison\\CNN-LSTM.pt",
+    "scaler_path": "C:\\Users\\Tanzila\\Desktop\\App related docs\\NeuroSense project experiments\\NeuroSense-project\\ml\\models\\deep_comparison\\sequence_scaler.joblib"
+}

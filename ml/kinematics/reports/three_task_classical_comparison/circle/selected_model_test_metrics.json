@@ -1,0 +1,23 @@
+{
+    "model": "Naive Bayes",
+    "split": "test",
+    "accuracy": 0.4444444444444444,
+    "sensitivity": 0.5,
+    "specificity": 0.4,
+    "precision": 0.4,
+    "f1": 0.4444444444444444,
+    "balanced_accuracy": 0.45,
+    "roc_auc": 0.375,
+    "brier_score": 0.5555864924453766,
+    "tn": 2,
+    "fp": 3,
+    "fn": 2,
+    "tp": 2,
+    "accuracy_ci_lower": 0.13699566226516652,
+    "accuracy_ci_upper": 0.787991493221132,
+    "sensitivity_ci_lower": 0.067585986488543,
+    "sensitivity_ci_upper": 0.932414013511457,
+    "specificity_ci_lower": 0.05274495052631693,
+    "specificity_ci_upper": 0.8533672003653268,
+    "selected_model": "Naive Bayes"
+}

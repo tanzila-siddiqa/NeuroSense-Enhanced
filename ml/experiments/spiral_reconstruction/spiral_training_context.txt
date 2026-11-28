@@ -1,0 +1,2680 @@
+SPIRAL TRAINING CONTEXT
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\experiments\spiral_reconstruction\reconstruct_spirals.py ==========
+from pathlib import Path
+import math
+import pandas as pd
+import matplotlib.pyplot as plt
+
+BASE = Path(__file__).resolve().parent
+DATA = BASE.parent.parent / "kinematics" / "processed_trajectories"
+PLOTS = BASE / "plots"
+
+for group in ["HC", "PD"]:
+    (PLOTS / group).mkdir(parents=True, exist_ok=True)
+
+files = sorted(DATA.glob("*_SPIR_R_processed.csv"))
+
+if not files:
+    raise FileNotFoundError(f"No original Spiral CSV files found in: {DATA}")
+
+records = {"HC": [], "PD": []}
+summary = []
+
+def draw_spiral(ax, x, y, title=None):
+    ax.plot(x, y, linewidth=1.0)
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.invert_yaxis()
+    ax.axis("off")
+    if title:
+        ax.set_title(title, fontsize=8)
+
+for file in files:
+    df = pd.read_csv(file)
+
+    required = {"x", "y", "label", "participant_id"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"{file.name} is missing columns: {missing}")
+
+    labels = df["label"].dropna().astype(str).unique()
+    if len(labels) != 1 or labels[0] not in records:
+        raise ValueError(f"Unexpected label in {file.name}: {labels}")
+
+    label = labels[0]
+    x = pd.to_numeric(df["x"], errors="coerce")
+    y = pd.to_numeric(df["y"], errors="coerce")
+    valid = x.notna() & y.notna()
+
+    x = x[valid].to_numpy()
+    y = y[valid].to_numpy()
+
+    if len(x) < 2:
+        raise ValueError(f"Not enough valid coordinates in {file.name}")
+
+    participant = str(df["participant_id"].dropna().iloc[0])
+    records[label].append((participant, x, y))
+
+    fig, ax = plt.subplots(figsize=(5, 5))
+    draw_spiral(ax, x, y, participant)
+    fig.tight_layout()
+    fig.savefig(PLOTS / label / f"{participant}.png", dpi=200,
+                bbox_inches="tight")
+    plt.close(fig)
+
+    summary.append({
+        "participant_id": participant,
+        "label": label,
+        "source_file": file.name,
+        "coordinate_points": len(x),
+        "x_min": x.min(),
+        "x_max": x.max(),
+        "y_min": y.min(),
+        "y_max": y.max()
+    })
+
+# Create one overview image for each group.
+for label, participants in records.items():
+    columns = 4
+    rows = math.ceil(len(participants) / columns)
+
+    fig, axes = plt.subplots(
+        rows, columns,
+        figsize=(16, rows * 3.2),
+        squeeze=False
+    )
+
+    for ax, (participant, x, y) in zip(axes.flat, participants):
+        draw_spiral(ax, x, y, participant)
+
+    for ax in axes.flat[len(participants):]:
+        ax.axis("off")
+
+    fig.suptitle(
+        f"Original Spiral Trajectories - {label} "
+        f"({len(participants)} participants)",
+        fontsize=16
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.98])
+    fig.savefig(BASE / f"overview_{label}.png",
+                dpi=180, bbox_inches="tight")
+    plt.close(fig)
+
+summary_df = pd.DataFrame(summary).sort_values("participant_id")
+summary_df.to_csv(BASE / "reconstruction_summary.csv", index=False)
+
+print("\nRECONSTRUCTION COMPLETED")
+print("-----------------------")
+print(f"Total participants: {len(summary_df)}")
+print(f"Healthy controls:   {len(records['HC'])}")
+print(f"Parkinson's:        {len(records['PD'])}")
+print(f"Total plots:        {len(summary_df)}")
+print(f"\nOutput folder: {BASE}")
+print("\nGenerated files:")
+print("- plots/HC/       Individual healthy drawings")
+print("- plots/PD/       Individual Parkinson's drawings")
+print("- overview_HC.png")
+print("- overview_PD.png")
+print("- reconstruction_summary.csv")
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\fusion\spiral_model_inference.py ==========
+
+from pathlib import Path
+import json
+
+import joblib
+import numpy as np
+import torch
+import torch.nn as nn
+
+from PIL import Image
+from torchvision import models, transforms
+
+from ml.fusion.weight_comparison import compare_task_weights
+from ml.fusion.drawing_task_fusion import select_dynamic_weights
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+IMAGE_CHECKPOINT = (
+    ROOT / "ml/experiments/image_model_comparison/drawing_spiral_convnext_tiny.pt"
+)
+
+MODEL_DIR = ROOT / "ml/models/three_task_deep_comparison/spiral"
+
+SCALER_PATH = MODEL_DIR / "sequence_scaler.joblib"
+SELECTED_MODEL_PATH = MODEL_DIR / "selected_model.json"
+
+DEVICE = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+
+SEQUENCE_LENGTH = 128
+INPUT_CHANNELS = 9
+HIDDEN_SIZE = 32
+DROPOUT = 0.30
+
+SUPPORTED_ARCHITECTURES = [
+    "LSTM",
+    "BiLSTM",
+    "GRU",
+    "1D-CNN",
+    "CNN-LSTM",
+    "CNN-BiGRU",
+]
+
+FEATURE_NAMES = [
+    "x_norm",
+    "y_norm",
+    "vx",
+    "vy",
+    "ax",
+    "ay",
+    "jx",
+    "jy",
+    "log_duration",
+]
+
+
+# ============================================================
+# KINEMATIC MODEL
+# ============================================================
+
+class KinematicModel(nn.Module):
+
+    def __init__(
+        self,
+        architecture,
+        input_channels=INPUT_CHANNELS,
+        hidden_size=HIDDEN_SIZE,
+        dropout=DROPOUT,
+    ):
+        super().__init__()
+
+        self.architecture = architecture
+
+        if architecture == "LSTM":
+
+            self.encoder = nn.LSTM(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True,
+            )
+
+            output_size = hidden_size
+
+        elif architecture == "BiLSTM":
+
+            self.encoder = nn.LSTM(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True,
+                bidirectional=True,
+            )
+
+            output_size = hidden_size * 2
+
+        elif architecture == "GRU":
+
+            self.encoder = nn.GRU(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True,
+            )
+
+            output_size = hidden_size
+
+        elif architecture == "1D-CNN":
+
+            self.encoder = nn.Sequential(
+                nn.Conv1d(
+                    input_channels,
+                    32,
+                    kernel_size=5,
+                    padding=2,
+                ),
+                nn.BatchNorm1d(32),
+                nn.ReLU(),
+                nn.MaxPool1d(2),
+                nn.Conv1d(
+                    32,
+                    64,
+                    kernel_size=3,
+                    padding=1,
+                ),
+                nn.BatchNorm1d(64),
+                nn.ReLU(),
+                nn.AdaptiveAvgPool1d(1),
+                nn.Flatten(),
+            )
+
+            output_size = 64
+
+        elif architecture in ["CNN-LSTM", "CNN-BiGRU"]:
+
+            self.cnn = nn.Sequential(
+                nn.Conv1d(
+                    input_channels,
+                    32,
+                    kernel_size=5,
+                    padding=2,
+                ),
+                nn.ReLU(),
+                nn.MaxPool1d(2),
+                nn.Conv1d(
+                    32,
+                    64,
+                    kernel_size=3,
+                    padding=1,
+                ),
+                nn.ReLU(),
+            )
+
+            if architecture == "CNN-LSTM":
+
+                self.rnn = nn.LSTM(
+                    input_size=64,
+                    hidden_size=hidden_size,
+                    batch_first=True,
+                )
+
+                output_size = hidden_size
+
+            else:
+
+                self.rnn = nn.GRU(
+                    input_size=64,
+                    hidden_size=hidden_size,
+                    batch_first=True,
+                    bidirectional=True,
+                )
+
+                output_size = hidden_size * 2
+
+        else:
+
+            raise ValueError(
+                f"Unsupported architecture: {architecture}"
+            )
+
+        self.classifier = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(output_size, 16),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(16, 1),
+        )
+
+    def forward(self, x):
+
+        if self.architecture in ["LSTM", "BiLSTM", "GRU"]:
+
+            _, state = self.encoder(x)
+
+            hidden = (
+                state[0]
+                if isinstance(state, tuple)
+                else state
+            )
+
+            if self.architecture == "BiLSTM":
+
+                features = torch.cat(
+                    [hidden[-2], hidden[-1]],
+                    dim=1,
+                )
+
+            else:
+
+                features = hidden[-1]
+
+        elif self.architecture == "1D-CNN":
+
+            features = self.encoder(
+                x.transpose(1, 2)
+            )
+
+        else:
+
+            features = self.cnn(
+                x.transpose(1, 2)
+            )
+
+            features = features.transpose(1, 2)
+
+            _, state = self.rnn(features)
+
+            hidden = (
+                state[0]
+                if isinstance(state, tuple)
+                else state
+            )
+
+            if self.architecture == "CNN-BiGRU":
+
+                features = torch.cat(
+                    [hidden[-2], hidden[-1]],
+                    dim=1,
+                )
+
+            else:
+
+                features = hidden[-1]
+
+        return self.classifier(features).squeeze(-1)
+
+
+# ============================================================
+# SEQUENCE CREATION
+# ============================================================
+
+def create_sequence(strokes):
+    """Convert frontend strokes into a 128 x 9 trajectory sequence."""
+
+    points = []
+
+    for stroke in strokes:
+
+        if not isinstance(stroke, list):
+            continue
+
+        for point in stroke:
+
+            if not isinstance(point, dict):
+                continue
+
+            try:
+
+                points.append((
+                    float(point["x"]),
+                    float(point["y"]),
+                    float(point["t"]),
+                ))
+
+            except (KeyError, TypeError, ValueError):
+
+                continue
+
+    arr = np.asarray(
+        points,
+        dtype=np.float64,
+    )
+
+    if arr.ndim != 2 or arr.shape[1] != 3:
+        raise ValueError(
+            "Invalid drawing trajectory."
+        )
+
+    arr = arr[
+        np.isfinite(arr).all(axis=1)
+    ]
+
+    if len(arr) < 3:
+        raise ValueError(
+            "At least three valid drawing points are required."
+        )
+
+    keep = []
+    previous_time = -np.inf
+
+    for i, timestamp in enumerate(arr[:, 2]):
+
+        if timestamp > previous_time:
+
+            keep.append(i)
+            previous_time = timestamp
+
+    arr = arr[keep]
+
+    if len(arr) < 3:
+        raise ValueError(
+            "Fewer than three strictly increasing timestamps."
+        )
+
+    x, y, t = arr[:, 0], arr[:, 1], arr[:, 2]
+
+    time_seconds = (
+        t - t[0]
+    ) / 1000.0
+
+    duration_seconds = float(
+        time_seconds[-1]
+    )
+
+    if duration_seconds <= 0:
+        raise ValueError(
+            "Drawing duration must be positive."
+        )
+
+    center_x = (
+        x.max() + x.min()
+    ) / 2.0
+
+    center_y = (
+        y.max() + y.min()
+    ) / 2.0
+
+    diagonal = np.sqrt(
+        (x.max() - x.min()) ** 2
+        + (y.max() - y.min()) ** 2
+    )
+
+    if diagonal <= 1e-8:
+        diagonal = 1.0
+
+    x_norm = (
+        x - center_x
+    ) / diagonal
+
+    y_norm = (
+        y - center_y
+    ) / diagonal
+
+    target_time = np.linspace(
+        0.0,
+        duration_seconds,
+        SEQUENCE_LENGTH,
+    )
+
+    x_uniform = np.interp(
+        target_time,
+        time_seconds,
+        x_norm,
+    )
+
+    y_uniform = np.interp(
+        target_time,
+        time_seconds,
+        y_norm,
+    )
+
+    dt = target_time[1] - target_time[0]
+
+    if dt <= 0:
+        raise ValueError(
+            "Invalid resampled time interval."
+        )
+
+    vx = np.gradient(
+        x_uniform,
+        dt,
+    )
+
+    vy = np.gradient(
+        y_uniform,
+        dt,
+    )
+
+    ax = np.gradient(
+        vx,
+        dt,
+    )
+
+    ay = np.gradient(
+        vy,
+        dt,
+    )
+
+    jx = np.gradient(
+        ax,
+        dt,
+    )
+
+    jy = np.gradient(
+        ay,
+        dt,
+    )
+
+    duration_channel = np.full(
+        SEQUENCE_LENGTH,
+        np.log1p(duration_seconds),
+        dtype=np.float64,
+    )
+
+    sequence = np.column_stack([
+        x_uniform,
+        y_uniform,
+        vx,
+        vy,
+        ax,
+        ay,
+        jx,
+        jy,
+        duration_channel,
+    ])
+
+    sequence = np.nan_to_num(
+        sequence,
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+
+    return sequence.astype(
+        np.float32
+    )
+
+
+# ============================================================
+# MODEL LOADING
+# ============================================================
+
+def load_spiral_models():
+
+    for path in (
+        IMAGE_CHECKPOINT,
+        SCALER_PATH,
+        SELECTED_MODEL_PATH,
+    ):
+
+        if not path.exists():
+
+            raise FileNotFoundError(
+                f"Required Spiral model file not found: {path}"
+            )
+
+    image_checkpoint = torch.load(
+        IMAGE_CHECKPOINT,
+        map_location=DEVICE,
+        weights_only=False,
+    )
+
+    image_model = models.convnext_tiny(
+        weights=None
+    )
+
+    image_model.classifier[2] = nn.Linear(
+        image_model.classifier[2].in_features,
+        2,
+    )
+
+    image_model.load_state_dict(
+        image_checkpoint["state_dict"]
+    )
+
+    image_model.to(DEVICE).eval()
+
+    with open(
+        SELECTED_MODEL_PATH,
+        "r",
+        encoding="utf-8",
+    ) as file:
+
+        selected_info = json.load(file)
+
+    architecture = selected_info.get(
+        "selected_architecture"
+    )
+
+    if architecture not in SUPPORTED_ARCHITECTURES:
+
+        raise ValueError(
+            f"Invalid selected Spiral architecture: {architecture}"
+        )
+
+    checkpoint_name = (
+        f"{architecture.replace('-', '_')}_best.pt"
+    )
+
+    config_name = (
+        f"{architecture.replace('-', '_')}_config.json"
+    )
+
+    checkpoint_path = MODEL_DIR / checkpoint_name
+    config_path = MODEL_DIR / config_name
+
+    for path in (
+        checkpoint_path,
+        config_path,
+    ):
+
+        if not path.exists():
+
+            raise FileNotFoundError(
+                f"Selected Spiral model file not found: {path}"
+            )
+
+    with open(
+        config_path,
+        "r",
+        encoding="utf-8",
+    ) as file:
+
+        config = json.load(file)
+
+    if config.get("task") != "spiral":
+
+        raise ValueError(
+            "Selected model configuration is not for Spiral."
+        )
+
+    if config.get("architecture") != architecture:
+
+        raise ValueError(
+            "Selected architecture does not match model configuration."
+        )
+
+    if (
+        config.get("input_channels") != INPUT_CHANNELS
+        or config.get("sequence_length") != SEQUENCE_LENGTH
+    ):
+
+        raise ValueError(
+            "Unexpected Spiral sequence configuration."
+        )
+
+    kinematic_model = KinematicModel(
+        architecture=architecture,
+        input_channels=config["input_channels"],
+        hidden_size=config["hidden_size"],
+        dropout=config["dropout"],
+    )
+
+    try:
+
+        kinematic_state = torch.load(
+            checkpoint_path,
+            map_location=DEVICE,
+            weights_only=True,
+        )
+
+    except TypeError:
+
+        kinematic_state = torch.load(
+            checkpoint_path,
+            map_location=DEVICE,
+        )
+
+    kinematic_model.load_state_dict(
+        kinematic_state
+    )
+
+    kinematic_model.to(DEVICE).eval()
+
+    scaler = joblib.load(
+        SCALER_PATH
+    )
+
+    print(
+        "\n[SPIRAL] Models loaded successfully.",
+        flush=True,
+    )
+
+    print(
+        "Selected kinematic architecture:",
+        architecture,
+        flush=True,
+    )
+
+    print(
+        "Kinematic checkpoint:",
+        checkpoint_path.name,
+        flush=True,
+    )
+
+    return {
+        "image_model": image_model,
+        "kinematic_model": kinematic_model,
+        "scaler": scaler,
+        "selected_architecture": architecture,
+        "device": DEVICE,
+    }
+
+
+# ============================================================
+# STATIC IMAGE PREDICTION
+# ============================================================
+
+def predict_static(image_model, image, device):
+    """Return Parkinson's probability from the static image model."""
+
+    if isinstance(image, (str, Path)):
+        image = Image.open(image).convert("RGB")
+
+    elif not isinstance(image, Image.Image):
+        raise TypeError(
+            "Spiral image must be a PIL Image or image path."
+        )
+
+    else:
+        image = image.convert("RGB")
+
+    transform = transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+        transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225],
+        ),
+    ])
+
+    image_tensor = transform(
+        image
+    ).unsqueeze(0).to(device)
+
+    with torch.inference_mode():
+
+        logits = image_model(
+            image_tensor
+        )
+
+        probabilities = torch.softmax(
+            logits,
+            dim=1,
+        )
+
+    # Existing class order: healthy, parkinson
+    return float(
+        probabilities[0, 1].item()
+    )
+
+
+# ============================================================
+# KINEMATIC PREDICTION
+# ============================================================
+
+def predict_kinematic(
+    kinematic_model,
+    sequence,
+    scaler,
+    device,
+):
+    """Return Parkinson's probability from the trajectory model."""
+
+    sequence = np.asarray(
+        sequence,
+        dtype=np.float32,
+    )
+
+    if sequence.shape != (
+        SEQUENCE_LENGTH,
+        INPUT_CHANNELS,
+    ):
+
+        raise ValueError(
+            f"Expected sequence shape "
+            f"({SEQUENCE_LENGTH}, {INPUT_CHANNELS}), "
+            f"received {sequence.shape}"
+        )
+
+    scaled_sequence = scaler.transform(
+        sequence
+    )
+
+    sequence_tensor = torch.as_tensor(
+        scaled_sequence,
+        dtype=torch.float32,
+    ).unsqueeze(0).to(device)
+
+    with torch.inference_mode():
+
+        logits = kinematic_model(
+            sequence_tensor
+        )
+
+        probability = torch.sigmoid(
+            logits
+        )[0].item()
+
+    return float(probability)
+
+
+# ============================================================
+# SPIRAL FUSION PREDICTION
+# ============================================================
+
+def predict_spiral(
+    image,
+    strokes,
+    loaded_models,
+):
+    """
+    Predict Spiral screening estimate using cached models.
+
+    Preserves the three-argument interface used by ml/app.py.
+    """
+
+    image_model = loaded_models["image_model"]
+    kinematic_model = loaded_models["kinematic_model"]
+    scaler = loaded_models["scaler"]
+
+    device = loaded_models.get(
+        "device",
+        DEVICE,
+    )
+
+    # Create trajectory sequence
+    sequence = create_sequence(
+        strokes
+    )
+
+    # Static image prediction
+    p_static = predict_static(
+        image_model,
+        image,
+        device,
+    )
+
+    # Kinematic prediction
+    p_kinematic = predict_kinematic(
+        kinematic_model,
+        sequence,
+        scaler,
+        device,
+    )
+
+    # Compare model predictions
+    weight_results = compare_task_weights(
+        p_kinematic,
+        p_static,
+    )
+
+    # Dynamic fusion
+    dynamic_result = select_dynamic_weights(
+        p_kinematic,
+        p_static,
+    )
+
+    fused_probability = float(
+        dynamic_result["fused_probability"]
+    )
+
+    model_disagreement = float(
+        dynamic_result["model_disagreement"]
+    )
+
+    high_disagreement = bool(
+        dynamic_result["high_disagreement"]
+    )
+
+    # Preserve the existing binary classification threshold
+    prediction = (
+        "parkinson"
+        if fused_probability >= 0.5
+        else "healthy"
+    )
+
+    confidence = max(
+        fused_probability,
+        1.0 - fused_probability,
+    )
+
+    # Return fields expected by ml/app.py
+    return {
+        "prediction": prediction,
+        "probability": fused_probability,
+        "confidence": confidence,
+
+        "p_static": p_static,
+        "p_kinematic": p_kinematic,
+
+        "static_confidence": max(
+            p_static,
+            1.0 - p_static,
+        ),
+
+        "kinematic_confidence": max(
+            p_kinematic,
+            1.0 - p_kinematic,
+        ),
+
+        "weight_comparison": weight_results,
+
+        "selected_kinematic_weight": float(dynamic_result["kinematic_weight"]),
+        "selected_static_weight": float(dynamic_result["static_weight"]),
+        "fusion_method": dynamic_result["weight_selection_method"],
+
+        "model_disagreement": model_disagreement,
+        "high_disagreement": high_disagreement,
+
+        # Binary result is returned; disagreement remains a warning.
+        "inconclusive": False,
+        "status": "available",
+    }
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\kinematics\augment_spiral.py ==========
+
+from pathlib import Path
+import pandas as pd
+import numpy as np
+import random
+
+# --------------------------------------------------
+# PROJECT PATHS
+# --------------------------------------------------
+
+PROJECT_DIR = Path(__file__).resolve().parents[2]
+
+INPUT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "processed_trajectories"
+)
+
+SPLIT_FILE = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "splits" / "participant_split_manifest.csv"
+)
+
+OUTPUT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "augmented_spiral"
+)
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# --------------------------------------------------
+# AUGMENTATION SETTINGS
+# --------------------------------------------------
+
+RANDOM_SEED = 42
+AUGMENTATIONS_PER_PARTICIPANT = 3
+
+ROTATION_RANGE = (-5.0, 5.0)
+SCALE_RANGE = (0.95, 1.05)
+TRANSLATION_FRACTION = 0.01
+
+random.seed(RANDOM_SEED)
+np.random.seed(RANDOM_SEED)
+
+# --------------------------------------------------
+# LOAD TRAINING PARTICIPANTS ONLY
+# --------------------------------------------------
+
+split_df = pd.read_csv(SPLIT_FILE)
+
+train_participants = split_df[
+    split_df["split"] == "train"
+]
+
+if len(train_participants) != 41:
+    raise ValueError(
+        f"Expected 41 training participants, "
+        f"found {len(train_participants)}"
+    )
+
+generated_files = []
+
+# --------------------------------------------------
+# AUGMENTATION FUNCTION
+# --------------------------------------------------
+
+def augment_trajectory(df):
+
+    x = df["x"].to_numpy(dtype=float)
+    y = df["y"].to_numpy(dtype=float)
+
+    if len(x) < 2:
+        raise ValueError("Trajectory has fewer than 2 points.")
+
+    # Calculate original trajectory centre
+    center_x = np.mean(x)
+    center_y = np.mean(y)
+
+    # Random rotation
+    angle = np.radians(
+        random.uniform(*ROTATION_RANGE)
+    )
+
+    # Random scaling
+    scale = random.uniform(*SCALE_RANGE)
+
+    # Small translations
+    shift_x = random.uniform(
+        -TRANSLATION_FRACTION,
+        TRANSLATION_FRACTION
+    ) * (np.max(x) - np.min(x))
+
+    shift_y = random.uniform(
+        -TRANSLATION_FRACTION,
+        TRANSLATION_FRACTION
+    ) * (np.max(y) - np.min(y))
+
+    # Move coordinates relative to centre
+    x_centered = x - center_x
+    y_centered = y - center_y
+
+    # Apply rotation and scaling
+    new_x = scale * (
+        x_centered * np.cos(angle)
+        - y_centered * np.sin(angle)
+    )
+
+    new_y = scale * (
+        x_centered * np.sin(angle)
+        + y_centered * np.cos(angle)
+    )
+
+    # Restore centre and apply translation
+    new_x = new_x + center_x + shift_x
+    new_y = new_y + center_y + shift_y
+
+    result = pd.DataFrame({
+        "x": new_x,
+        "y": new_y,
+        "timestamp_ms": df["timestamp_ms"].to_numpy()
+    })
+
+    return result, angle, scale, shift_x, shift_y
+
+
+# --------------------------------------------------
+# GENERATE AUGMENTED TRAINING TRAJECTORIES
+# --------------------------------------------------
+
+for _, participant in train_participants.iterrows():
+
+    participant_id = participant["participant_id"]
+    label = participant["label"]
+
+    input_file = (
+        INPUT_DIR / f"{participant_id}_processed.csv"
+    )
+
+    if not input_file.exists():
+        raise FileNotFoundError(input_file)
+
+    original_df = pd.read_csv(input_file)
+
+    required_columns = [
+        "x", "y", "timestamp_ms"
+    ]
+
+    if not all(
+        column in original_df.columns
+        for column in required_columns
+    ):
+        raise ValueError(
+            f"Missing required columns in {input_file.name}"
+        )
+
+    if original_df[required_columns].isnull().any().any():
+        raise ValueError(
+            f"Missing trajectory values in {input_file.name}"
+        )
+
+    for augmentation_number in range(
+        1, AUGMENTATIONS_PER_PARTICIPANT + 1
+    ):
+
+        augmented_df, angle, scale, sx, sy = (
+            augment_trajectory(original_df)
+        )
+
+        augmented_df["participant_id"] = participant_id
+        augmented_df["label"] = label
+        augmented_df["data_origin"] = "synthetic"
+        augmented_df["augmentation_parent_id"] = participant_id
+        augmented_df["augmentation_number"] = augmentation_number
+
+        output_file = (
+            OUTPUT_DIR
+            / f"{participant_id}_aug_{augmentation_number}.csv"
+        )
+
+        augmented_df.to_csv(
+            output_file,
+            index=False
+        )
+
+        generated_files.append({
+            "participant_id": participant_id,
+            "label": label,
+            "augmentation_number": augmentation_number,
+            "rotation_degrees": np.degrees(angle),
+            "scale": scale,
+            "translation_x": sx,
+            "translation_y": sy,
+            "output_file": output_file.name
+        })
+
+
+# --------------------------------------------------
+# SAVE AUGMENTATION REPORT
+# --------------------------------------------------
+
+report = pd.DataFrame(generated_files)
+
+report_file = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "reports" / "spiral_augmentation_report.csv"
+)
+
+report_file.parent.mkdir(parents=True, exist_ok=True)
+
+report.to_csv(report_file, index=False)
+
+print("=" * 55)
+print("NEUROSENSE - SPIRAL DATA AUGMENTATION")
+print("=" * 55)
+
+print("\nOriginal training participants:",
+      len(train_participants))
+
+print("Augmentations per participant:",
+      AUGMENTATIONS_PER_PARTICIPANT)
+
+print("Synthetic trajectories generated:",
+      len(report))
+
+print("\nSynthetic class distribution:")
+print(report["label"].value_counts())
+
+print("\nAugmented data saved in:")
+print(OUTPUT_DIR)
+
+print("\nAugmentation report saved in:")
+print(report_file)
+
+print("\nAugmentation completed successfully.")
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\kinematics\augment_spiral_v2.py ==========
+
+from pathlib import Path
+import pandas as pd
+import numpy as np
+
+# --------------------------------------------------
+# PROJECT PATHS
+# --------------------------------------------------
+
+PROJECT_DIR = Path(__file__).resolve().parents[2]
+
+INPUT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "processed_trajectories"
+)
+
+SPLIT_FILE = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "splits" / "participant_split_manifest.csv"
+)
+
+OUTPUT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "augmented_spiral_v2"
+)
+
+REPORT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics" / "reports"
+)
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+REPORT_DIR.mkdir(parents=True, exist_ok=True)
+
+# --------------------------------------------------
+# AUGMENTATION SETTINGS
+# --------------------------------------------------
+
+RANDOM_SEED = 42
+AUGMENTATIONS_PER_PARTICIPANT = 3
+
+ROTATION_RANGE = (-5.0, 5.0)
+SCALE_RANGE = (0.95, 1.05)
+TRANSLATION_FRACTION = 0.01
+
+rng = np.random.default_rng(RANDOM_SEED)
+
+# --------------------------------------------------
+# COLUMN DEFINITIONS
+# --------------------------------------------------
+
+REQUIRED_COLUMNS = [
+    "x", "y", "timestamp_ms",
+    "velocity_x", "velocity_y",
+    "acceleration_x", "acceleration_y",
+    "jerk_x", "jerk_y",
+    "velocity_magnitude",
+    "acceleration_magnitude",
+    "jerk_magnitude",
+    "participant_id", "label"
+]
+
+VECTOR_PAIRS = [
+    ("velocity_x", "velocity_y"),
+    ("acceleration_x", "acceleration_y"),
+    ("jerk_x", "jerk_y")
+]
+
+# --------------------------------------------------
+# LOAD TRAINING PARTICIPANTS ONLY
+# --------------------------------------------------
+
+split_df = pd.read_csv(SPLIT_FILE)
+
+train_participants = split_df[
+    split_df["split"] == "train"
+].copy()
+
+if len(train_participants) != 41:
+    raise ValueError(
+        f"Expected 41 training participants, "
+        f"found {len(train_participants)}"
+    )
+
+generated_files = []
+
+# --------------------------------------------------
+# GEOMETRIC TRANSFORMATION
+# --------------------------------------------------
+
+def rotate_and_scale(vx, vy, rotation, scale):
+
+    cosine = np.cos(rotation)
+    sine = np.sin(rotation)
+
+    new_vx = scale * (
+        vx * cosine - vy * sine
+    )
+
+    new_vy = scale * (
+        vx * sine + vy * cosine
+    )
+
+    return new_vx, new_vy
+
+
+def augment_trajectory(df):
+
+    result = df.copy()
+
+    # Random transformation parameters
+    angle_degrees = rng.uniform(*ROTATION_RANGE)
+    angle = np.radians(angle_degrees)
+
+    scale = rng.uniform(*SCALE_RANGE)
+
+    # Original positions
+    x = df["x"].to_numpy(dtype=float)
+    y = df["y"].to_numpy(dtype=float)
+
+    if len(x) < 2:
+        raise ValueError("Trajectory has fewer than 2 points.")
+
+    # Trajectory centre
+    center_x = np.mean(x)
+    center_y = np.mean(y)
+
+    # Small translations
+    shift_x = rng.uniform(
+        -TRANSLATION_FRACTION,
+        TRANSLATION_FRACTION
+    ) * (np.max(x) - np.min(x))
+
+    shift_y = rng.uniform(
+        -TRANSLATION_FRACTION,
+        TRANSLATION_FRACTION
+    ) * (np.max(y) - np.min(y))
+
+    # Transform positions
+    centered_x = x - center_x
+    centered_y = y - center_y
+
+    new_x, new_y = rotate_and_scale(
+        centered_x,
+        centered_y,
+        angle,
+        scale
+    )
+
+    result["x"] = new_x + center_x + shift_x
+    result["y"] = new_y + center_y + shift_y
+
+    # Transform velocity, acceleration and jerk
+    for col_x, col_y in VECTOR_PAIRS:
+
+        vx = df[col_x].to_numpy(dtype=float)
+        vy = df[col_y].to_numpy(dtype=float)
+
+        transformed_x, transformed_y = (
+            rotate_and_scale(
+                vx,
+                vy,
+                angle,
+                scale
+            )
+        )
+
+        result[col_x] = transformed_x
+        result[col_y] = transformed_y
+
+    # Recalculate derivative magnitudes
+    result["velocity_magnitude"] = np.hypot(
+        result["velocity_x"],
+        result["velocity_y"]
+    )
+
+    result["acceleration_magnitude"] = np.hypot(
+        result["acceleration_x"],
+        result["acceleration_y"]
+    )
+
+    result["jerk_magnitude"] = np.hypot(
+        result["jerk_x"],
+        result["jerk_y"]
+    )
+
+    return result, angle_degrees, scale, shift_x, shift_y
+
+
+# --------------------------------------------------
+# GENERATE AUGMENTED TRAJECTORIES
+# --------------------------------------------------
+
+for _, participant in train_participants.iterrows():
+
+    participant_id = participant["participant_id"]
+    label = participant["label"]
+
+    input_file = (
+        INPUT_DIR / f"{participant_id}_processed.csv"
+    )
+
+    if not input_file.exists():
+        raise FileNotFoundError(input_file)
+
+    original_df = pd.read_csv(input_file)
+
+    missing_columns = [
+        col for col in REQUIRED_COLUMNS
+        if col not in original_df.columns
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            f"{input_file.name} is missing: {missing_columns}"
+        )
+
+    numeric_columns = [
+        "x", "y", "timestamp_ms",
+        "velocity_x", "velocity_y",
+        "acceleration_x", "acceleration_y",
+        "jerk_x", "jerk_y"
+    ]
+
+    numeric_values = original_df[
+        numeric_columns
+    ].to_numpy(dtype=float)
+
+    if not np.isfinite(numeric_values).all():
+        raise ValueError(
+            f"Non-finite values found in {input_file.name}"
+        )
+
+    for augmentation_number in range(
+        1, AUGMENTATIONS_PER_PARTICIPANT + 1
+    ):
+
+        augmented_df, angle, scale, sx, sy = (
+            augment_trajectory(original_df)
+        )
+
+        augmented_df["data_origin"] = "synthetic"
+        augmented_df["augmentation_parent_id"] = participant_id
+        augmented_df["augmentation_number"] = augmentation_number
+        augmented_df["augmentation_split"] = "train"
+
+        output_file = (
+            OUTPUT_DIR
+            / f"{participant_id}_aug_{augmentation_number}.csv"
+        )
+
+        augmented_df.to_csv(
+            output_file,
+            index=False
+        )
+
+        generated_files.append({
+            "participant_id": participant_id,
+            "label": label,
+            "augmentation_number": augmentation_number,
+            "rotation_degrees": angle,
+            "scale": scale,
+            "translation_x": sx,
+            "translation_y": sy,
+            "output_file": output_file.name
+        })
+
+
+# --------------------------------------------------
+# SAVE REPORT
+# --------------------------------------------------
+
+report = pd.DataFrame(generated_files)
+
+report_file = (
+    REPORT_DIR / "spiral_augmentation_v2_report.csv"
+)
+
+report.to_csv(report_file, index=False)
+
+print("=" * 55)
+print("NEUROSENSE - SPIRAL AUGMENTATION V2")
+print("=" * 55)
+
+print("\nOriginal training participants:",
+      len(train_participants))
+
+print("Augmentations per participant:",
+      AUGMENTATIONS_PER_PARTICIPANT)
+
+print("Synthetic trajectories generated:",
+      len(report))
+
+print("\nClass distribution:")
+print(report["label"].value_counts())
+
+print("\nOutput directory:")
+print(OUTPUT_DIR)
+
+print("\nReport:")
+print(report_file)
+
+print("\nAugmentation completed successfully.")
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\kinematics\diagnose_spiral_features.py ==========
+
+from pathlib import Path
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = ROOT / "ml/kinematics/three_task_sequences"
+
+FEATURE_NAMES = [
+    "x_norm", "y_norm", "vx", "vy",
+    "ax", "ay", "jx", "jy", "log_duration"
+]
+
+X_TRAIN = np.load(DATA_DIR / "X_train.npy")
+METADATA = pd.read_csv(DATA_DIR / "metadata_train.csv")
+
+if len(METADATA) != len(X_TRAIN):
+    raise ValueError("Metadata and training array rows do not match.")
+
+# Use original Spiral records only, excluding synthetic Circle/Meander data.
+mask = (
+    METADATA["task"].astype(str).str.lower().eq("spiral")
+    & METADATA["data_origin"].astype(str).str.lower().eq("original")
+)
+
+spiral_indices = np.flatnonzero(mask.to_numpy())
+spiral_metadata = METADATA.iloc[spiral_indices].reset_index(drop=True)
+spiral_data = X_TRAIN[spiral_indices]
+
+print("Original Spiral training samples:", len(spiral_indices))
+print("\nClass counts:")
+print(spiral_metadata["label"].value_counts().to_string())
+
+for label in ["HC", "PD"]:
+    class_mask = (
+        spiral_metadata["label"].astype(str).str.upper().eq(label).to_numpy()
+    )
+    samples = spiral_data[class_mask]
+
+    print(f"\n========== {label} SPIRAL ==========")
+    print("Samples:", len(samples))
+
+    for i, name in enumerate(FEATURE_NAMES):
+        values = samples[:, :, i]
+
+        print(
+            f"{name:15s} "
+            f"min={values.min():10.4f} "
+            f"max={values.max():10.4f} "
+            f"mean={values.mean():10.4f} "
+            f"std={values.std():10.4f}"
+        )
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\kinematics\evaluate_spiral_checkpoint.py ==========
+
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+
+from sklearn.metrics import (
+    accuracy_score,
+    confusion_matrix,
+    classification_report,
+    roc_auc_score,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+
+DATA_DIR = ROOT / "ml/kinematics/three_task_sequences"
+MODEL_DIR = ROOT / "ml/models/three_task_deep_comparison/spiral"
+
+ARRAY_PATH = DATA_DIR / "three_task_sequences.npy"
+METADATA_PATH = DATA_DIR / "three_task_metadata.csv"
+
+CHECKPOINT_PATH = MODEL_DIR / "1D_CNN_best.pt"
+SCALER_PATH = MODEL_DIR / "sequence_scaler.joblib"
+
+DEVICE = torch.device("cpu")
+THRESHOLD = 0.5
+
+
+class KinematicCNN(nn.Module):
+    def __init__(self, input_channels=9):
+        super().__init__()
+
+        self.encoder = nn.Sequential(
+            nn.Conv1d(input_channels, 32, kernel_size=5, padding=2),
+            nn.BatchNorm1d(32),
+            nn.ReLU(),
+            nn.MaxPool1d(2),
+
+            nn.Conv1d(32, 64, kernel_size=3, padding=1),
+            nn.BatchNorm1d(64),
+            nn.ReLU(),
+
+            nn.AdaptiveAvgPool1d(1),
+            nn.Flatten(),
+        )
+
+        self.classifier = nn.Sequential(
+            nn.Dropout(0.3),
+            nn.Linear(64, 16),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(16, 1),
+        )
+
+    def forward(self, x):
+        features = self.encoder(x.transpose(1, 2))
+        return self.classifier(features).squeeze(-1)
+
+
+def main():
+    print("\n========== SPIRAL CHECKPOINT EVALUATION ==========")
+
+    for path in [
+        ARRAY_PATH,
+        METADATA_PATH,
+        CHECKPOINT_PATH,
+        SCALER_PATH,
+    ]:
+        if not path.exists():
+            raise FileNotFoundError(f"Missing file: {path}")
+
+    # Load original prepared sequences and metadata.
+    X = np.load(ARRAY_PATH, allow_pickle=False)
+    metadata = pd.read_csv(METADATA_PATH)
+
+    if X.ndim != 3 or X.shape[1:] != (128, 9):
+        raise ValueError(f"Unexpected sequence shape: {X.shape}")
+
+    if len(X) != len(metadata):
+        raise ValueError("Array and metadata row counts differ.")
+
+    metadata["task"] = metadata["task"].astype(str).str.strip().str.lower()
+    metadata["split"] = metadata["split"].astype(str).str.strip().str.lower()
+
+    metadata["split"] = metadata["split"].replace({
+        "val": "validation",
+        "valid": "validation",
+        "training": "train",
+    })
+
+    label_mapping = {
+        "HC": 0,
+        "CONTROL": 0,
+        "HEALTHY": 0,
+        "PD": 1,
+        "PARKINSON": 1,
+        "PARKINSON'S": 1,
+        "PARKINSONS": 1,
+        "PATIENT": 1,
+    }
+
+    labels = (
+        metadata["label"]
+        .astype(str)
+        .str.strip()
+        .str.upper()
+        .map(label_mapping)
+    )
+
+    if labels.isnull().any():
+        raise ValueError("Unknown labels found in metadata.")
+
+    metadata["label_binary"] = labels.astype(int)
+
+    # Select only Spiral samples.
+    spiral_mask = metadata["task"] == "spiral"
+
+    X_spiral = X[spiral_mask.to_numpy()]
+    spiral_metadata = metadata.loc[spiral_mask].reset_index(drop=True)
+
+    y = spiral_metadata["label_binary"].to_numpy()
+
+    print("Spiral samples:", len(X_spiral))
+    print("Sequence shape:", X_spiral.shape)
+
+    # Load the exact scaler and saved model used by inference.
+    scaler = joblib.load(SCALER_PATH)
+
+    model = KinematicCNN(input_channels=9)
+
+    state_dict = torch.load(
+        CHECKPOINT_PATH,
+        map_location=DEVICE,
+        weights_only=True,
+    )
+
+    model.load_state_dict(state_dict)
+    model.to(DEVICE)
+    model.eval()
+
+    # Apply the saved training scaler.
+    n, seq_len, channels = X_spiral.shape
+
+    X_scaled = scaler.transform(
+        X_spiral.reshape(-1, channels)
+    ).reshape(n, seq_len, channels)
+
+    X_tensor = torch.tensor(
+        X_scaled,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+
+    # Generate predictions without retraining.
+    with torch.inference_mode():
+        logits = model(X_tensor)
+        probabilities = torch.sigmoid(logits).cpu().numpy()
+
+    results = spiral_metadata[
+        ["participant_id", "label", "label_binary", "split"]
+    ].copy()
+
+    results["logit"] = logits.cpu().numpy()
+    results["probability"] = probabilities
+    results["predicted_label"] = (
+        probabilities >= THRESHOLD
+    ).astype(int)
+
+    output_dir = ROOT / "ml/kinematics/reports"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    results.to_csv(
+        output_dir / "spiral_checkpoint_predictions.csv",
+        index=False,
+    )
+
+    # Evaluate each original split independently.
+    for split in ["train", "validation", "test"]:
+        subset = results[results["split"] == split]
+
+        if subset.empty:
+            continue
+
+        actual = subset["label_binary"].to_numpy()
+        predicted = subset["predicted_label"].to_numpy()
+        probs = subset["probability"].to_numpy()
+
+        print(f"\n========== {split.upper()} ==========")
+
+        print("Samples:", len(subset))
+        print("Actual healthy:", int((actual == 0).sum()))
+        print("Actual Parkinson's:", int((actual == 1).sum()))
+
+        print("Predicted healthy:", int((predicted == 0).sum()))
+        print("Predicted Parkinson's:", int((predicted == 1).sum()))
+
+        print("Mean probability:", round(float(probs.mean()), 6))
+        print("Minimum probability:", round(float(probs.min()), 6))
+        print("Maximum probability:", round(float(probs.max()), 6))
+
+        print("Mean probability for healthy samples:",
+              round(float(probs[actual == 0].mean()), 6))
+
+        print("Mean probability for Parkinson's samples:",
+              round(float(probs[actual == 1].mean()), 6))
+
+        print("Accuracy:", round(float(accuracy_score(actual, predicted)), 4))
+
+        print("Confusion matrix:")
+        print(confusion_matrix(actual, predicted, labels=[0, 1]))
+
+        print("Classification report:")
+        print(classification_report(
+            actual,
+            predicted,
+            labels=[0, 1],
+            target_names=["Healthy", "Parkinson's"],
+            zero_division=0,
+        ))
+
+        if len(np.unique(actual)) == 2:
+            print("ROC-AUC:", round(float(roc_auc_score(actual, probs)), 4))
+
+    print("\nPredictions saved to:")
+    print(output_dir / "spiral_checkpoint_predictions.csv")
+
+    print("\n========== EVALUATION COMPLETE ==========")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\kinematics\kinematic_inference.py ==========
+
+from pathlib import Path
+
+import joblib
+import numpy as np
+import torch
+import torch.nn as nn
+
+
+# --------------------------------------------------
+# PATHS
+# --------------------------------------------------
+
+ML_DIR = Path(__file__).resolve().parents[1]
+
+MODEL_PATH = ML_DIR / "models" / "deep_comparison" / "CNN-LSTM.pt"
+SCALER_PATH = ML_DIR / "models" / "deep_comparison" / "sequence_scaler.joblib"
+
+DEVICE = torch.device("cpu")
+SEQUENCE_LENGTH = 128
+
+
+# --------------------------------------------------
+# CNN-LSTM ARCHITECTURE
+# Must match the trained model exactly.
+# --------------------------------------------------
+
+class CNNLSTM(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+
+        self.conv = nn.Conv1d(
+            in_channels=9,
+            out_channels=32,
+            kernel_size=5,
+            padding=2
+        )
+
+        self.bn = nn.BatchNorm1d(32)
+        self.relu = nn.ReLU()
+        self.pool = nn.MaxPool1d(2)
+
+        self.lstm = nn.LSTM(
+            input_size=32,
+            hidden_size=32,
+            batch_first=True
+        )
+
+        self.dropout = nn.Dropout(0.35)
+        self.fc = nn.Linear(32, 1)
+
+    def forward(self, x):
+
+        # (batch, 128, 9) -> (batch, 9, 128)
+        x = x.transpose(1, 2)
+
+        x = self.conv(x)
+        x = self.bn(x)
+        x = self.relu(x)
+        x = self.pool(x)
+
+        # (batch, 32, 64) -> (batch, 64, 32)
+        x = x.transpose(1, 2)
+
+        x, _ = self.lstm(x)
+
+        # Last time-step output
+        x = x[:, -1, :]
+
+        x = self.dropout(x)
+        x = self.fc(x)
+
+        return x
+
+
+# --------------------------------------------------
+# LOAD TRAINED MODEL AND SCALER
+# --------------------------------------------------
+
+_model = None
+_scaler = None
+
+
+def load_kinematic_model():
+
+    global _model, _scaler
+
+    if _model is None:
+
+        if not MODEL_PATH.exists():
+            raise FileNotFoundError(
+                f"CNN-LSTM model not found: {MODEL_PATH}"
+            )
+
+        if not SCALER_PATH.exists():
+            raise FileNotFoundError(
+                f"Sequence scaler not found: {SCALER_PATH}"
+            )
+
+        model = CNNLSTM().to(DEVICE)
+
+        state_dict = torch.load(
+            MODEL_PATH,
+            map_location=DEVICE,
+            weights_only=True
+        )
+
+        model.load_state_dict(state_dict)
+        model.eval()
+
+        _model = model
+        _scaler = joblib.load(SCALER_PATH)
+
+    return _model, _scaler
+
+
+# --------------------------------------------------
+# PREPARE TIMESTAMPED DRAWING TRAJECTORY
+# --------------------------------------------------
+
+
+def create_sequence(strokes):
+
+    points = []
+
+    for stroke in strokes:
+        for point in stroke:
+            try:
+                x = float(point["x"])
+                y = float(point["y"])
+                t = float(point["t"])
+
+                if np.isfinite([x, y, t]).all():
+                    points.append([x, y, t])
+
+            except (KeyError, TypeError, ValueError):
+                continue
+
+    if len(points) < 3:
+        raise ValueError(
+            "At least 3 valid trajectory points are required."
+        )
+
+    data = np.asarray(points, dtype=np.float64)
+
+    x = data[:, 0]
+    y = data[:, 1]
+    timestamp_ms = data[:, 2]
+
+    # Match training: keep strictly increasing timestamps.
+    keep = []
+    previous_time = -np.inf
+
+    for i, timestamp in enumerate(timestamp_ms):
+        if timestamp > previous_time:
+            keep.append(i)
+            previous_time = timestamp
+
+    x = x[keep]
+    y = y[keep]
+    timestamp_ms = timestamp_ms[keep]
+
+    if len(timestamp_ms) < 3:
+        raise ValueError(
+            "Not enough points with increasing timestamps."
+        )
+
+    # Convert milliseconds to seconds.
+    time_seconds = (
+        timestamp_ms - timestamp_ms[0]
+    ) / 1000.0
+
+    duration_seconds = float(time_seconds[-1])
+
+    if duration_seconds <= 0:
+        raise ValueError("Drawing duration must be positive.")
+
+    # Normalize coordinates exactly as in training.
+    center_x = (np.max(x) + np.min(x)) / 2.0
+    center_y = (np.max(y) + np.min(y)) / 2.0
+
+    diagonal = np.sqrt(
+        (np.max(x) - np.min(x)) ** 2
+        + (np.max(y) - np.min(y)) ** 2
+    )
+
+    if diagonal <= 1e-8:
+        diagonal = 1.0
+
+    x_norm = (x - center_x) / diagonal
+    y_norm = (y - center_y) / diagonal
+
+    # Resample coordinates BEFORE calculating derivatives.
+    target_time = np.linspace(
+        0.0,
+        duration_seconds,
+        SEQUENCE_LENGTH
+    )
+
+    x_uniform = np.interp(
+        target_time,
+        time_seconds,
+        x_norm
+    )
+
+    y_uniform = np.interp(
+        target_time,
+        time_seconds,
+        y_norm
+    )
+
+    dt = target_time[1] - target_time[0]
+
+    if dt <= 0:
+        raise ValueError(
+            "Invalid resampled time interval."
+        )
+
+    # Calculate derivatives on the uniform time grid.
+    vx = np.gradient(x_uniform, dt)
+    vy = np.gradient(y_uniform, dt)
+
+    ax = np.gradient(vx, dt)
+    ay = np.gradient(vy, dt)
+
+    jx = np.gradient(ax, dt)
+    jy = np.gradient(ay, dt)
+
+    # Duration channel.
+    duration_channel = np.full(
+        SEQUENCE_LENGTH,
+        np.log1p(duration_seconds),
+        dtype=np.float64
+    )
+
+    # Preserve the exact nine-channel training order.
+    sequence = np.column_stack([
+        x_uniform,
+        y_uniform,
+        vx,
+        vy,
+        ax,
+        ay,
+        jx,
+        jy,
+        duration_channel,
+    ])
+
+    sequence = np.nan_to_num(
+        sequence,
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0
+    )
+
+    return sequence.astype(np.float32)
+
+
+# --------------------------------------------------
+# PREDICTION
+# --------------------------------------------------
+
+def predict_kinematic(strokes):
+
+    model, scaler = load_kinematic_model()
+
+    sequence = create_sequence(strokes)
+
+    # Apply the same training scaler.
+    scaled = scaler.transform(sequence)
+
+    tensor = torch.tensor(
+        scaled,
+        dtype=torch.float32
+    ).unsqueeze(0).to(DEVICE)
+
+    with torch.no_grad():
+
+        logits = model(tensor)
+
+        probability = torch.sigmoid(logits).item()
+
+    prediction = "PD" if probability >= 0.5 else "HC"
+
+    return {
+        "model": "CNN-LSTM",
+        "prediction": prediction,
+        "probability": round(float(probability), 6),
+        "sequence_length": SEQUENCE_LENGTH
+    }
+
+
+
+========== C:\Users\Tanzila\Desktop\App related docs\NeuroSense project experiments\NeuroSense-project\ml\kinematics\train_kinematic.py ==========
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    roc_auc_score,
+)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+
+# --------------------------------------------------
+# PATHS AND SETTINGS
+# --------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent
+
+PROCESSED_DIR = BASE_DIR / "processed_trajectories"
+AUGMENTED_DIR = BASE_DIR / "augmented_spiral_v2"
+SPLIT_FILE = BASE_DIR / "splits" / "participant_split_manifest.csv"
+
+MODEL_DIR = BASE_DIR.parent / "models"
+REPORT_DIR = BASE_DIR / "reports"
+
+MODEL_PATH = MODEL_DIR / "spiral_kinematic_model.joblib"
+REPORT_PATH = REPORT_DIR / "kinematic_training_metrics.json"
+
+RANDOM_STATE = 42
+
+
+# --------------------------------------------------
+# FEATURE EXTRACTION
+# --------------------------------------------------
+
+def extract_features(df: pd.DataFrame) -> dict:
+    """
+    Extract movement features using x, y and timestamp_ms.
+
+    Derivatives are calculated from positions and timestamps
+    so that the same feature extraction can be used for
+    training and later live predictions.
+    """
+
+    x = df["x"].to_numpy(dtype=float)
+    y = df["y"].to_numpy(dtype=float)
+    t = df["timestamp_ms"].to_numpy(dtype=float)
+
+    valid = (
+        np.isfinite(x)
+        & np.isfinite(y)
+        & np.isfinite(t)
+    )
+
+    x = x[valid]
+    y = y[valid]
+    t = t[valid]
+
+    if len(x) < 3:
+        raise ValueError("Trajectory has too few valid points.")
+
+    # Calculate time differences in seconds.
+    dt_all = np.diff(t) / 1000.0
+
+    dx_all = np.diff(x)
+    dy_all = np.diff(y)
+
+    # Ignore invalid time intervals without deleting source rows.
+    valid_intervals = (
+        np.isfinite(dt_all)
+        & (dt_all > 0)
+    )
+
+    dt = dt_all[valid_intervals]
+    dx = dx_all[valid_intervals]
+    dy = dy_all[valid_intervals]
+
+    if len(dt) < 2:
+        raise ValueError("Not enough valid time intervals.")
+
+    # Velocity.
+    vx = dx / dt
+    vy = dy / dt
+
+    speed = np.hypot(vx, vy)
+
+    # Acceleration using interval midpoint timing.
+    acceleration_dt = (dt[:-1] + dt[1:]) / 2.0
+
+    ax = np.diff(vx) / acceleration_dt
+    ay = np.diff(vy) / acceleration_dt
+
+    acceleration = np.hypot(ax, ay)
+
+    # Jerk.
+    if len(ax) >= 2:
+        jerk_dt = (
+            acceleration_dt[:-1] + acceleration_dt[1:]
+        ) / 2.0
+
+        jx = np.diff(ax) / jerk_dt
+        jy = np.diff(ay) / jerk_dt
+
+        jerk = np.hypot(jx, jy)
+    else:
+        jerk = np.array([], dtype=float)
+
+    # Geometric measurements.
+    path_length = float(np.sum(np.hypot(dx, dy)))
+
+    duration = float((t[-1] - t[0]) / 1000.0)
+
+    direct_distance = float(
+        np.hypot(x[-1] - x[0], y[-1] - y[0])
+    )
+
+    # Statistical helpers.
+    def mean(values):
+        return float(np.mean(values)) if len(values) else 0.0
+
+    def std(values):
+        return float(np.std(values)) if len(values) else 0.0
+
+    def median(values):
+        return float(np.median(values)) if len(values) else 0.0
+
+    def percentile(values, q):
+        return float(np.percentile(values, q)) if len(values) else 0.0
+
+    mean_speed = mean(speed)
+    mean_acceleration = mean(acceleration)
+    mean_jerk = mean(jerk)
+
+    return {
+        "duration_s": duration,
+        "point_count": len(x),
+        "valid_interval_count": len(dt),
+
+        "path_length": path_length,
+        "direct_distance": direct_distance,
+        "straightness": (
+            direct_distance / path_length
+            if path_length > 0 else 0.0
+        ),
+
+        "mean_speed": mean_speed,
+        "std_speed": std(speed),
+        "median_speed": median(speed),
+        "p90_speed": percentile(speed, 90),
+
+        "mean_acceleration": mean_acceleration,
+        "std_acceleration": std(acceleration),
+        "median_acceleration": median(acceleration),
+        "p90_acceleration": percentile(acceleration, 90),
+
+        "mean_jerk": mean_jerk,
+        "std_jerk": std(jerk),
+        "median_jerk": median(jerk),
+        "p90_jerk": percentile(jerk, 90),
+
+        "speed_cv": (
+            std(speed) / mean_speed
+            if mean_speed > 0 else 0.0
+        ),
+
+        "acceleration_cv": (
+            std(acceleration) / mean_acceleration
+            if mean_acceleration > 0 else 0.0
+        ),
+
+        "jerk_cv": (
+            std(jerk) / mean_jerk
+            if mean_jerk > 0 else 0.0
+        ),
+
+        "pause_fraction": (
+            float(np.mean(speed < 5))
+            if len(speed) else 0.0
+        ),
+
+        "duplicate_timestamp_count": int(
+            np.sum(np.diff(t) == 0)
+        ),
+    }
+
+
+# --------------------------------------------------
+# LOAD REAL PARTICIPANTS
+# --------------------------------------------------
+
+def participant_features(path: Path):
+    df = pd.read_csv(path)
+
+    features = extract_features(df)
+
+    participant_id = str(df["participant_id"].iloc[0])
+    label = str(df["label"].iloc[0]).strip().upper()
+
+    return participant_id, label, features
+
+
+def load_real_participants():
+
+    rows = []
+
+    for path in sorted(PROCESSED_DIR.glob("*.csv")):
+
+        participant_id, label, features = participant_features(path)
+
+        rows.append({
+            "participant_id": participant_id,
+            "label": label,
+            **features,
+        })
+
+    if not rows:
+        raise ValueError("No real participant CSV files found.")
+
+    return pd.DataFrame(rows)
+
+
+# --------------------------------------------------
+# LOAD TRAINING AUGMENTATIONS ONLY
+# --------------------------------------------------
+
+def load_training_augmentations():
+
+    rows = []
+
+    for path in sorted(AUGMENTED_DIR.glob("*.csv")):
+
+        df = pd.read_csv(path)
+
+        # Identify the original participant.
+        participant_id = str(
+            df["augmentation_parent_id"].iloc[0]
+        )
+
+        label = str(
+            df["label"].iloc[0]
+        ).strip().upper()
+
+        augmentation_split = str(
+            df["augmentation_split"].iloc[0]
+        ).strip().lower()
+
+        # Only training augmentations are permitted.
+        if augmentation_split != "train":
+            continue
+
+        features = extract_features(df)
+
+        rows.append({
+            "participant_id": participant_id,
+            "label": label,
+            **features,
+        })
+
+    if not rows:
+        raise ValueError("No training augmentations were found.")
+
+    return pd.DataFrame(rows)
+
+
+# --------------------------------------------------
+# TRAINING AND EVALUATION
+# --------------------------------------------------
+
+def main():
+
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+
+    print("[KINEMATIC] Loading participant split...")
+
+    split = pd.read_csv(SPLIT_FILE)
+
+    split.columns = [
+        column.strip().lower()
+        for column in split.columns
+    ]
+
+    required_columns = {
+        "participant_id",
+        "label",
+        "split",
+    }
+
+    if not required_columns.issubset(split.columns):
+        raise ValueError(
+            f"Split manifest must contain {required_columns}"
+        )
+
+    print("[KINEMATIC] Loading real trajectories...")
+
+    real = load_real_participants()
+
+    # Match real participant records with the split manifest.
+    real = real.merge(
+        split[["participant_id", "split"]],
+        on="participant_id",
+        how="left",
+        validate="one_to_one",
+    )
+
+    if real["split"].isna().any():
+        raise ValueError(
+            "Some real participants have no split assignment."
+        )
+
+    # Separate the original participants.
+    train_real = real[
+        real["split"].str.lower() == "train"
+    ].copy()
+
+    validation = real[
+        real["split"].str.lower().isin(["validation", "val"])
+    ].copy()
+
+    test = real[
+        real["split"].str.lower() == "test"
+    ].copy()
+
+    if train_real.empty or validation.empty or test.empty:
+        raise ValueError(
+            "Training, validation or test participant group is empty."
+        )
+
+    print("[KINEMATIC] Loading training augmentations...")
+
+    augmented = load_training_augmentations()
+
+    # Keep only augmentations whose parent is in training.
+    train_ids = set(train_real["participant_id"])
+
+    augmented = augmented[
+        augmented["participant_id"].isin(train_ids)
+    ].copy()
+
+    # Check that synthetic labels match their original participants.
+    parent_labels = train_real.set_index(
+        "participant_id"
+    )["label"].to_dict()
+
+    for _, row in augmented.iterrows():
+
+        expected_label = parent_labels[row["participant_id"]]
+
+        if row["label"] != expected_label:
+            raise ValueError(
+                f"Label mismatch for augmentation of "
+                f"{row['participant_id']}"
+            )
+
+    if augmented.empty:
+        raise ValueError(
+            "No training augmentations match training participants."
+        )
+
+    # Feature columns only.
+    feature_columns = [
+        column for column in real.columns
+        if column not in {
+            "participant_id",
+            "label",
+            "split",
+        }
+    ]
+
+    # Training data: original training participants + their augmentations.
+    X_train = pd.concat(
+        [
+            train_real[feature_columns],
+            augmented[feature_columns],
+        ],
+        ignore_index=True,
+    )
+
+    y_train = pd.concat(
+        [
+            train_real["label"],
+            augmented["label"],
+        ],
+        ignore_index=True,
+    )
+
+    # Validation and test contain real participants only.
+    X_val = validation[feature_columns]
+    y_val = validation["label"]
+
+    X_test = test[feature_columns]
+    y_test = test["label"]
+
+    print("\n========== DATA SUMMARY ==========")
+
+    print("Real training participants:", len(train_real))
+    print("Training augmentations:", len(augmented))
+    print("Validation participants:", len(validation))
+    print("Test participants:", len(test))
+
+    print("\nTraining class counts:")
+    print(y_train.value_counts())
+
+    # --------------------------------------------------
+    # CLASSIFIER
+    # --------------------------------------------------
+
+    pipeline = Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+
+        ("scaler", StandardScaler()),
+
+        ("classifier", RandomForestClassifier(
+            n_estimators=400,
+            max_depth=5,
+            min_samples_leaf=2,
+            class_weight="balanced",
+            random_state=RANDOM_STATE,
+        )),
+    ])
+
+    print("\n[KINEMATIC] Training model...")
+
+    pipeline.fit(X_train, y_train)
+
+    # --------------------------------------------------
+    # VALIDATION EVALUATION
+    # --------------------------------------------------
+
+    val_predictions = pipeline.predict(X_val)
+
+    print("\n========== VALIDATION RESULTS ==========")
+
+    print(
+        "Accuracy:",
+        accuracy_score(y_val, val_predictions)
+    )
+
+    print(
+        classification_report(
+            y_val,
+            val_predictions,
+            zero_division=0,
+        )
+    )
+
+    print("Confusion matrix:")
+    print(confusion_matrix(y_val, val_predictions))
+
+    # --------------------------------------------------
+    # FINAL TEST EVALUATION
+    # --------------------------------------------------
+
+    test_predictions = pipeline.predict(X_test)
+
+    print("\n========== TEST RESULTS ==========")
+
+    print(
+        "Accuracy:",
+        accuracy_score(y_test, test_predictions)
+    )
+
+    print(
+        classification_report(
+            y_test,
+            test_predictions,
+            zero_division=0,
+        )
+    )
+
+    print("Confusion matrix:")
+    print(confusion_matrix(y_test, test_predictions))
+
+    classes = list(pipeline.classes_)
+
+    if "PD" not in classes:
+        raise ValueError("PD class is missing from model classes.")
+
+    pd_index = classes.index("PD")
+
+    test_probabilities = pipeline.predict_proba(X_test)[:, pd_index]
+
+    test_binary = (
+        y_test.to_numpy() == "PD"
+    ).astype(int)
+
+    try:
+        test_auc = float(
+            roc_auc_score(test_binary, test_probabilities)
+        )
+    except ValueError:
+        test_auc = None
+
+    # --------------------------------------------------
+    # SAVE MODEL
+    # --------------------------------------------------
+
+    model_bundle = {
+        "pipeline": pipeline,
+        "feature_columns": feature_columns,
+        "classes": classes,
+        "positive_class": "PD",
+        "task": "spiral",
+        "version": "1.0",
+        "input_features": [
+            "x",
+            "y",
+            "timestamp_ms",
+        ],
+    }
+
+    joblib.dump(model_bundle, MODEL_PATH)
+
+    # --------------------------------------------------
+    # SAVE METRICS
+    # --------------------------------------------------
+
+    metrics = {
+        "train_real_participants": len(train_real),
+        "train_augmentations": len(augmented),
+        "validation_participants": len(validation),
+        "test_participants": len(test),
+
+        "validation_accuracy": float(
+            accuracy_score(y_val, val_predictions)
+        ),
+
+        "test_accuracy": float(
+            accuracy_score(y_test, test_predictions)
+        ),
+
+        "test_roc_auc": test_auc,
+
+        "test_confusion_matrix": confusion_matrix(
+            y_test,
+            test_predictions,
+        ).tolist(),
+
+        "feature_columns": feature_columns,
+        "classes": classes,
+
+        "note": (
+            "Exploratory research model based on a small participant "
+            "dataset. Not clinically validated and not intended for "
+            "medical diagnosis."
+        ),
+    }
+
+    with open(REPORT_PATH, "w", encoding="utf-8") as file:
+        json.dump(metrics, file, indent=2)
+
+    print("\n========== SAVED FILES ==========")
+
+    print("Model:", MODEL_PATH)
+    print("Metrics:", REPORT_PATH)
+
+    print("\n[KINEMATIC] Training complete.")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+========== SPIRAL IMAGE FILENAMES: healthy ==========
+.gitkeep
+sp1-H1.jpg
+sp1-H10.jpg
+sp1-H11.jpg
+sp1-H12.jpg
+sp1-H13.jpg
+sp1-H14.jpg
+sp1-H16.jpg
+sp1-H17.jpg
+sp1-H18.jpg
+sp1-H19.jpg
+sp1-H2.jpg
+sp1-H20.jpg
+sp1-H21.jpg
+sp1-H22.jpg
+
+
+========== SPIRAL IMAGE FILENAMES: parkinson ==========
+.gitkeep
+sp1-P1.jpg
+sp1-P10.jpg
+sp1-P11.jpg
+sp1-P12.jpg
+sp1-P13.jpg
+sp1-P14.jpg
+sp1-P15.jpg
+sp1-P16.jpg
+sp1-P17.jpg
+sp1-P18.jpg
+sp1-P19.jpg
+sp1-P2.jpg
+sp1-P20.jpg
+sp1-P21.jpg

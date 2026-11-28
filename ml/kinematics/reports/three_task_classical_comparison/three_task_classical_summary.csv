@@ -1,0 +1,4 @@
+task,selected_model,weighted_validation_score,test_accuracy,test_sensitivity,test_specificity,test_balanced_accuracy,test_roc_auc,test_brier_score
+spiral,XGBoost,0.7772112054895571,0.7777777777777778,0.5,1.0,0.75,1.0,0.1642948704648364
+circle,Naive Bayes,0.7508332811540817,0.4444444444444444,0.5,0.4,0.45,0.375,0.5555864924453766
+meander,Random Forest,0.6435787653924864,0.3333333333333333,0.0,0.6,0.3,0.55,0.2913021046577068

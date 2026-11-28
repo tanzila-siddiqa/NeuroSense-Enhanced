@@ -1,0 +1,78 @@
+{
+    "task": "meander",
+    "architecture": "mobilenet_v2",
+    "validation": {
+        "accuracy": 1.0,
+        "precision": 1.0,
+        "sensitivity": 1.0,
+        "recall": 1.0,
+        "specificity": 1.0,
+        "balanced_accuracy": 1.0,
+        "f1": 1.0,
+        "roc_auc": 1.0,
+        "brier_score": 0.005331243501995734,
+        "confusion_matrix": [
+            [
+                20,
+                0
+            ],
+            [
+                0,
+                20
+            ]
+        ],
+        "n_images": 40,
+        "n_participants": 10,
+        "confidence_intervals_95": {
+            "accuracy": {
+                "lower_95": 1.0,
+                "upper_95": 1.0
+            },
+            "sensitivity": {
+                "lower_95": 1.0,
+                "upper_95": 1.0
+            },
+            "specificity": {
+                "lower_95": 1.0,
+                "upper_95": 1.0
+            }
+        }
+    },
+    "test": {
+        "accuracy": 0.925,
+        "precision": 0.8421052631578947,
+        "sensitivity": 1.0,
+        "recall": 1.0,
+        "specificity": 0.875,
+        "balanced_accuracy": 0.9375,
+        "f1": 0.9142857142857143,
+        "roc_auc": 0.9947916666666667,
+        "brier_score": 0.06617877129240479,
+        "confusion_matrix": [
+            [
+                21,
+                3
+            ],
+            [
+                0,
+                16
+            ]
+        ],
+        "n_images": 40,
+        "n_participants": 10,
+        "confidence_intervals_95": {
+            "accuracy": {
+                "lower_95": 0.825,
+                "upper_95": 1.0
+            },
+            "sensitivity": {
+                "lower_95": 1.0,
+                "upper_95": 1.0
+            },
+            "specificity": {
+                "lower_95": 0.7083333333333334,
+                "upper_95": 1.0
+            }
+        }
+    }
+}

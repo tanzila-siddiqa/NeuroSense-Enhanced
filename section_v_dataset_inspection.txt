@@ -1,0 +1,2272 @@
+
+
+==================================================
+FILE: ml\prepare_dataset.py
+==================================================
+"""Prepare the supplied NeuroSense raw dataset for training.
+
+Usage (from the ml folder):
+    python prepare_dataset.py --source "C:\path\to\EXTRACTED_DATASET"
+
+The source folder should contain:
+    drawings/healthy/Spiral, Circle, Meander
+    drawings/parkinson/Spiral, Circle, Meander
+    voice/Healthy
+    voice/Parkinson
+
+The 81-row voice_features.csv is intentionally NOT used because the raw WAV
+files are the source of truth for the voice model. The separate 195-row
+voice_data.data file is also not mixed into this project.
+"""
+
+from __future__ import annotations
+import argparse
+import shutil
+from pathlib import Path
+
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+AUDIO_EXT = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".webm"}
+
+def copy_files(src: Path, dst: Path, extensions: set[str]) -> int:
+    count = 0
+    if not src.exists():
+        return 0
+    dst.mkdir(parents=True, exist_ok=True)
+    for f in src.rglob("*"):
+        if f.is_file() and f.suffix.lower() in extensions:
+            target = dst / f.name
+            # Avoid accidental overwrite when duplicate names exist.
+            if target.exists():
+                target = dst / f"{f.stem}_{count}{f.suffix}"
+            shutil.copy2(f, target)
+            count += 1
+    return count
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--source", required=True, help="Extracted dataset folder")
+    ap.add_argument("--dest", default="./datasets", help="NeuroSense datasets folder")
+    args = ap.parse_args()
+
+    source = Path(args.source).expanduser().resolve()
+    dest = Path(args.dest).expanduser().resolve()
+
+    drawing_src = source / "drawings"
+    voice_src = source / "voice"
+
+    if not drawing_src.exists():
+        raise FileNotFoundError(f"Missing drawings folder: {drawing_src}")
+    if not voice_src.exists():
+        raise FileNotFoundError(f"Missing voice folder: {voice_src}")
+
+    total = 0
+    task_map = {"Spiral": "spiral", "Circle": "circle", "Meander": "meander"}
+    for source_class, target_class in [("healthy", "healthy"), ("parkinson", "parkinson")]:
+        for source_task, target_task in task_map.items():
+            n = copy_files(
+                drawing_src / source_class / source_task,
+                dest / "drawing" / target_task / target_class,
+                IMAGE_EXT,
+            )
+            print(f"drawing/{target_task}/{target_class}: {n}")
+            total += n
+
+    voice_map = {"Healthy": "healthy", "Parkinson": "parkinson"}
+    for source_class, target_class in voice_map.items():
+        n = copy_files(
+            voice_src / source_class,
+            dest / "voice" / target_class,
+            AUDIO_EXT,
+        )
+        print(f"voice/{target_class}: {n}")
+        total += n
+
+    print(f"\nPrepared {total} files under: {dest}")
+    print("Note: voice_features.csv and voice_data.data were not copied.")
+
+if __name__ == "__main__":
+    main()
+
+
+==================================================
+FILE: ml\augment_circle.py
+==================================================
+from pathlib import Path
+from PIL import Image, ImageEnhance
+import random
+
+# --------------------------------------------------
+# PATHS
+# --------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent
+
+SOURCE_DIR = BASE_DIR / "datasets" / "drawing" / "circle"
+OUTPUT_DIR = BASE_DIR / "datasets" / "drawing" / "circle_augmented"
+
+random.seed(42)
+
+# Number of augmented images per original
+AUGMENTATIONS_PER_IMAGE = 5
+
+
+# --------------------------------------------------
+# AUGMENTATION FUNCTIONS
+# --------------------------------------------------
+
+def rotate_image(img, angle):
+    return img.rotate(angle, resample=Image.Resampling.BICUBIC, fillcolor="white")
+
+
+def scale_image(img, scale):
+    width, height = img.size
+
+    new_width = int(width * scale)
+    new_height = int(height * scale)
+
+    resized = img.resize(
+        (new_width, new_height),
+        Image.Resampling.BICUBIC
+    )
+
+    canvas = Image.new("RGB", (width, height), "white")
+
+    x = (width - new_width) // 2
+    y = (height - new_height) // 2
+
+    canvas.paste(resized, (x, y))
+
+    return canvas
+
+
+def shift_image(img, dx, dy):
+    width, height = img.size
+
+    shifted = Image.new("RGB", (width, height), "white")
+    shifted.paste(img, (dx, dy))
+
+    return shifted
+
+
+# --------------------------------------------------
+# PROCESS DATASET
+# --------------------------------------------------
+
+total_original = 0
+total_augmented = 0
+
+classes = ["healthy", "parkinson"]
+
+for class_name in classes:
+
+    source_class = SOURCE_DIR / class_name
+    output_class = OUTPUT_DIR / class_name
+
+    output_class.mkdir(parents=True, exist_ok=True)
+
+    images = list(source_class.glob("*.jpg"))
+
+    print(f"\n{class_name}: {len(images)} original images")
+
+    for image_path in images:
+
+        try:
+            img = Image.open(image_path).convert("RGB")
+        except Exception as e:
+            print(f"Skipping {image_path.name}: {e}")
+            continue
+
+        total_original += 1
+
+        # --------------------------------------------------
+        # SAVE ORIGINAL
+        # --------------------------------------------------
+
+        original_name = image_path.stem
+
+        img.save(
+            output_class / f"{original_name}_original.jpg",
+            quality=95
+        )
+
+        # --------------------------------------------------
+        # CREATE AUGMENTATIONS
+        # --------------------------------------------------
+
+        for i in range(AUGMENTATIONS_PER_IMAGE):
+
+            aug = img.copy()
+
+            # 1. Small rotation
+            angle = random.uniform(-8, 8)
+            aug = rotate_image(aug, angle)
+
+            # 2. Small scaling
+            scale = random.uniform(0.94, 1.06)
+            aug = scale_image(aug, scale)
+
+            # 3. Small translation
+            dx = random.randint(-8, 8)
+            dy = random.randint(-8, 8)
+            aug = shift_image(aug, dx, dy)
+
+            # Save
+            output_name = (
+                f"{original_name}_aug_{i + 1}.jpg"
+            )
+
+            aug.save(
+                output_class / output_name,
+                quality=95
+            )
+
+            total_augmented += 1
+
+
+# --------------------------------------------------
+# SUMMARY
+# --------------------------------------------------
+
+print("\n" + "=" * 50)
+print("CIRCLE DATA AUGMENTATION COMPLETE")
+print("=" * 50)
+
+print(f"Original images processed : {total_original}")
+print(f"Augmented images created  : {total_augmented}")
+print(f"Total images              : {total_original + total_augmented}")
+
+print(f"\nSaved to:")
+print(OUTPUT_DIR)
+
+
+==================================================
+FILE: ml\kinematics\split_participants.py
+==================================================
+
+from pathlib import Path
+import pandas as pd
+import random
+
+# Project paths
+PROJECT_DIR = Path(__file__).resolve().parents[2]
+
+INPUT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "processed_trajectories"
+)
+
+OUTPUT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "splits"
+)
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+RANDOM_SEED = 42
+
+# Collect original participants
+participants = []
+
+for file_path in sorted(INPUT_DIR.glob("*_processed.csv")):
+
+    df = pd.read_csv(file_path, usecols=["participant_id", "label"])
+
+    participants.append({
+        "participant_id": df["participant_id"].iloc[0],
+        "label": df["label"].iloc[0],
+        "source_file": file_path.name,
+        "data_origin": "real"
+    })
+
+data = pd.DataFrame(participants)
+
+if len(data) != 58:
+    raise ValueError(
+        f"Expected 58 participants, found {len(data)}"
+    )
+
+if data["participant_id"].duplicated().any():
+    raise ValueError("Duplicate participant IDs found.")
+
+if data["label"].value_counts().to_dict() != {"HC": 30, "PD": 28}:
+    raise ValueError("Unexpected PD/HC class distribution.")
+
+rng = random.Random(RANDOM_SEED)
+
+split_records = []
+
+# Split each class independently
+for label in ["PD", "HC"]:
+
+    group = data[data["label"] == label].to_dict("records")
+
+    rng.shuffle(group)
+
+    train_count = round(0.70 * len(group))
+
+    remaining = group[train_count:]
+
+    validation_count = round(0.50 * len(remaining))
+
+    train = group[:train_count]
+    validation = remaining[:validation_count]
+    test = remaining[validation_count:]
+
+    for record in train:
+        record["split"] = "train"
+
+    for record in validation:
+        record["split"] = "validation"
+
+    for record in test:
+        record["split"] = "test"
+
+    split_records.extend(train + validation + test)
+
+# Save participant split manifest
+split_df = pd.DataFrame(split_records)
+
+split_df = split_df.sort_values(
+    ["split", "label", "participant_id"]
+)
+
+output_file = OUTPUT_DIR / "participant_split_manifest.csv"
+
+split_df.to_csv(output_file, index=False)
+
+print("=" * 55)
+print("NEUROSENSE - PARTICIPANT-LEVEL DATA SPLITTING")
+print("=" * 55)
+
+print("\nSplit distribution:")
+print(pd.crosstab(split_df["split"], split_df["label"]))
+
+print("\nTotal participants:", len(split_df))
+print("Unique participants:", split_df["participant_id"].nunique())
+
+print("\nSplit saved to:")
+print(output_file)
+
+
+==================================================
+FILE: ml\kinematics\check_participant_split.py
+==================================================
+
+from pathlib import Path
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = ROOT / "ml/kinematics/three_task_sequences"
+
+files = {
+    "train": DATA_DIR / "metadata_train.csv",
+    "validation": DATA_DIR / "metadata_validation.csv",
+    "test": DATA_DIR / "metadata_test.csv",
+}
+
+metadata = {
+    split: pd.read_csv(path)
+    for split, path in files.items()
+}
+
+participants = {
+    split: set(df["participant_id"].astype(str))
+    for split, df in metadata.items()
+}
+
+print("PARTICIPANT COUNTS")
+for split, ids in participants.items():
+    print(f"{split}: {len(ids)} unique participants")
+
+print("\nOVERLAP BETWEEN SPLITS")
+pairs = [
+    ("train", "validation"),
+    ("train", "test"),
+    ("validation", "test"),
+]
+
+for first, second in pairs:
+    overlap = participants[first] & participants[second]
+    print(f"{first} vs {second}: {len(overlap)} overlapping participants")
+    if overlap:
+        print("Overlapping IDs:", sorted(overlap))
+
+print("\nTASK COUNTS BY SPLIT")
+for split, df in metadata.items():
+    print(f"\n{split.upper()}")
+    print(df["task"].value_counts().to_string())
+
+print("\nRESULT")
+if any(
+    participants[first] & participants[second]
+    for first, second in pairs
+):
+    print("WARNING: Participant overlap detected.")
+else:
+    print("PASS: No participant IDs are shared across the three splits.")
+
+
+==================================================
+FILE: ml\kinematics\generate_synthetic_circle.py
+==================================================
+
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+BASE = Path(__file__).resolve().parents[2]
+KIN = BASE / "ml" / "kinematics"
+
+SOURCE_DIR = KIN / "processed_trajectories"
+MANIFEST = KIN / "splits" / "participant_split_manifest.csv"
+
+# Keep the two-participant prototype untouched.
+OUTPUT_DIR = KIN / "synthetic_circle"
+REPORT_DIR = KIN / "reports"
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+REPORT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def calculate_features(df):
+    result = df.copy()
+
+    x = result["x"].to_numpy(dtype=float)
+    y = result["y"].to_numpy(dtype=float)
+    time_ms = result["timestamp_ms"].to_numpy(dtype=float)
+
+    n = len(result)
+    if n < 4:
+        raise ValueError("At least 4 points are required.")
+
+    time_s = time_ms / 1000.0
+    dt = np.diff(time_s)
+    valid = dt > 0
+
+    vx = np.full(n, np.nan)
+    vy = np.full(n, np.nan)
+    ax = np.full(n, np.nan)
+    ay = np.full(n, np.nan)
+    jx = np.full(n, np.nan)
+    jy = np.full(n, np.nan)
+
+    for i in range(1, n):
+        if valid[i - 1]:
+            vx[i] = (x[i] - x[i - 1]) / dt[i - 1]
+            vy[i] = (y[i] - y[i - 1]) / dt[i - 1]
+
+    velocity_time = np.full(n, np.nan)
+    velocity_time[1:] = (time_s[:-1] + time_s[1:]) / 2
+
+    for i in range(2, n):
+        if np.isfinite([vx[i], vx[i-1], vy[i], vy[i-1]]).all():
+            delta_t = velocity_time[i] - velocity_time[i-1]
+            if delta_t > 0:
+                ax[i] = (vx[i] - vx[i-1]) / delta_t
+                ay[i] = (vy[i] - vy[i-1]) / delta_t
+
+    for i in range(3, n):
+        if np.isfinite([ax[i], ax[i-1], ay[i], ay[i-1]]).all():
+            delta_t = time_s[i] - time_s[i-1]
+            if delta_t > 0:
+                jx[i] = (ax[i] - ax[i-1]) / delta_t
+                jy[i] = (ay[i] - ay[i-1]) / delta_t
+
+    result["dt_ms"] = np.r_[np.nan, np.diff(time_ms)]
+    result["interval_valid"] = np.r_[False, valid]
+
+    result["velocity_x"] = vx
+    result["velocity_y"] = vy
+    result["acceleration_x"] = ax
+    result["acceleration_y"] = ay
+    result["jerk_x"] = jx
+    result["jerk_y"] = jy
+
+    result["velocity_magnitude"] = np.hypot(vx, vy)
+    result["acceleration_magnitude"] = np.hypot(ax, ay)
+    result["jerk_magnitude"] = np.hypot(jx, jy)
+
+    return result
+
+
+
+def spiral_to_circle(df):
+    x = df["x"].to_numpy(dtype=float)
+    y = df["y"].to_numpy(dtype=float)
+
+    cx = float(np.median(x))
+    cy = float(np.median(y))
+
+    dx = x - cx
+    dy = y - cy
+
+    radius = np.hypot(dx, dy)
+
+    # Calculate angles only where the radius is sufficiently large.
+    # Near-zero-radius points have unreliable angular information.
+    near_center_threshold = max(
+       1e-6,
+       0.20 * np.max(radius)
+    )
+
+    valid = radius > near_center_threshold
+
+    if np.sum(valid) < 3:
+        raise ValueError("Insufficient valid points for angle reconstruction.")
+
+    raw_angle = np.arctan2(dy, dx)
+
+    # Unwrap valid angles while preserving their original indices.
+    valid_indices = np.flatnonzero(valid)
+    valid_angles = np.unwrap(raw_angle[valid])
+
+    # Interpolate angles at near-zero-radius points.
+    angle = np.interp(
+        np.arange(len(radius)),
+        valid_indices,
+        valid_angles
+    )
+
+    if np.std(angle) < 1e-8:
+        raise ValueError("Insufficient angular movement.")
+
+    angle_scaled = (angle - angle.mean()) / (angle.std() + 1e-8)
+
+    trend = np.polyval(
+        np.polyfit(angle_scaled, radius, 2),
+        angle_scaled
+    )
+
+    radial_residual = radius - trend
+    circle_radius = np.median(radius) + radial_residual
+
+    if not np.isfinite(circle_radius).all() or np.min(circle_radius) <= 0:
+        raise ValueError("Circle reconstruction produced invalid radii.")
+
+    new_df = df.copy()
+
+    new_df["x"] = cx + circle_radius * np.cos(angle)
+    new_df["y"] = cy + circle_radius * np.sin(angle)
+
+    synthetic = calculate_features(new_df)
+
+    geometry = {
+        "center_x": cx,
+        "center_y": cy,
+        "median_circle_radius": float(np.median(circle_radius)),
+        "radial_residual_std": float(np.std(radial_residual)),
+        "angular_progression": float(angle[-1] - angle[0])
+    }
+
+    return synthetic, geometry
+
+
+def main():
+    manifest = pd.read_csv(MANIFEST)
+
+    required_columns = {
+        "participant_id", "label", "split", "source_file"
+    }
+
+    missing = required_columns - set(manifest.columns)
+    if missing:
+        raise ValueError(f"Manifest missing columns: {sorted(missing)}")
+
+    manifest = manifest[
+        manifest["label"].isin(["PD", "HC"])
+    ].copy()
+
+    if manifest.empty:
+        raise ValueError("No PD or HC participants found in manifest.")
+
+    if manifest["participant_id"].duplicated().any():
+        duplicates = manifest.loc[
+            manifest["participant_id"].duplicated(),
+            "participant_id"
+        ].tolist()
+        raise ValueError(f"Duplicate participant IDs: {duplicates}")
+
+    summaries = []
+    preview_samples = {"PD": None, "HC": None}
+
+    print("Starting full synthetic Circle generation...")
+    print("Participants in manifest:", len(manifest))
+
+    for index, participant in manifest.iterrows():
+        participant_id = str(participant["participant_id"])
+        label = str(participant["label"])
+        split = str(participant["split"])
+        source_file = SOURCE_DIR / str(participant["source_file"])
+
+        try:
+            if not source_file.is_file():
+                raise FileNotFoundError(f"Source not found: {source_file}")
+
+            original = pd.read_csv(source_file)
+
+            required_data = {"x", "y", "timestamp_ms"}
+            if not required_data.issubset(original.columns):
+                raise ValueError("Source file lacks required trajectory columns.")
+
+            synthetic, geometry = spiral_to_circle(original)
+
+            synthetic["participant_id"] = participant_id
+            synthetic["label"] = label
+            synthetic["data_origin"] = "synthetic_circle_from_spiral"
+            synthetic["source_participant_id"] = participant_id
+            synthetic["source_task"] = "spiral"
+            synthetic["target_task"] = "circle"
+            synthetic["original_split"] = split
+
+            class_folder = "parkinson" if label == "PD" else "healthy"
+            output_folder = OUTPUT_DIR / class_folder
+            output_folder.mkdir(parents=True, exist_ok=True)
+
+            output_file = output_folder / (
+                participant_id + "_synthetic_circle.csv"
+            )
+
+            synthetic.to_csv(output_file, index=False)
+
+            if preview_samples[label] is None:
+                preview_samples[label] = (
+                    original.copy(),
+                    synthetic.copy(),
+                    participant_id
+                )
+
+            summaries.append({
+                "participant_id": participant_id,
+                "label": label,
+                "split": split,
+                "source_file": str(source_file),
+                "synthetic_file": str(output_file),
+                "points": len(synthetic),
+                "valid_intervals": int(
+                    synthetic["interval_valid"].sum()
+                ),
+                "valid_velocity": int(
+                    synthetic["velocity_x"].notna().sum()
+                ),
+                "valid_acceleration": int(
+                    synthetic["acceleration_x"].notna().sum()
+                ),
+                "valid_jerk": int(
+                    synthetic["jerk_x"].notna().sum()
+                ),
+                **geometry,
+                "status": "PASS",
+                "error": ""
+            })
+
+            print(
+                f"[{len(summaries)}/{len(manifest)}] "
+                f"Created {participant_id} ({label}, {split})"
+            )
+
+        except Exception as exc:
+            summaries.append({
+                "participant_id": participant_id,
+                "label": label,
+                "split": split,
+                "source_file": str(source_file),
+                "synthetic_file": "",
+                "points": 0,
+                "valid_intervals": 0,
+                "valid_velocity": 0,
+                "valid_acceleration": 0,
+                "valid_jerk": 0,
+                "center_x": np.nan,
+                "center_y": np.nan,
+                "median_circle_radius": np.nan,
+                "radial_residual_std": np.nan,
+                "angular_progression": np.nan,
+                "status": "FAILED",
+                "error": str(exc)
+            })
+
+            print(
+                f"[FAILED] {participant_id}: {exc}"
+            )
+
+    report = pd.DataFrame(summaries)
+
+    report_file = REPORT_DIR / "synthetic_circle_generation_report.csv"
+    report.to_csv(report_file, index=False)
+
+    # Save one representative preview for each class.
+    available = [
+        label for label in ["PD", "HC"]
+        if preview_samples[label] is not None
+    ]
+
+    if available:
+        fig, axes = plt.subplots(
+            len(available), 2,
+            figsize=(10, 5 * len(available)),
+            squeeze=False
+        )
+
+        for row, label in enumerate(available):
+            original, synthetic, participant_id = preview_samples[label]
+
+            axes[row, 0].plot(original["x"], original["y"], linewidth=0.8)
+            axes[row, 0].set_title(
+                f"Original Spiral - {label} ({participant_id})"
+            )
+            axes[row, 0].set_aspect("equal", adjustable="box")
+            axes[row, 0].invert_yaxis()
+            axes[row, 0].grid(True)
+
+            axes[row, 1].plot(
+                synthetic["x"], synthetic["y"], linewidth=0.8
+            )
+            axes[row, 1].set_title(
+                f"Synthetic Circle - {label} ({participant_id})"
+            )
+            axes[row, 1].set_aspect("equal", adjustable="box")
+            axes[row, 1].invert_yaxis()
+            axes[row, 1].grid(True)
+
+        plt.tight_layout()
+        preview_file = REPORT_DIR / "synthetic_circle_generation_preview.png"
+        plt.savefig(preview_file, dpi=150)
+        plt.close()
+    else:
+        preview_file = None
+
+    passed = int((report["status"] == "PASS").sum())
+    failed = int((report["status"] == "FAILED").sum())
+
+    print("\n========== CIRCLE GENERATION SUMMARY ==========")
+    print("Manifest participants:", len(manifest))
+    print("Successfully generated:", passed)
+    print("Failed:", failed)
+    print("PD files:", int(
+        ((report["label"] == "PD") & (report["status"] == "PASS")).sum()
+    ))
+    print("Healthy files:", int(
+        ((report["label"] == "HC") & (report["status"] == "PASS")).sum()
+    ))
+    print("Report:", report_file)
+    print("Preview:", preview_file)
+    print("Output folder:", OUTPUT_DIR)
+
+    if failed:
+        print("\nSome participants failed. Check the report before training.")
+    else:
+        print("\nAll manifest participants generated successfully.")
+
+
+if __name__ == "__main__":
+    main()
+
+
+==================================================
+FILE: ml\kinematics\generate_synthetic_meander.py
+==================================================
+
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+BASE = Path(__file__).resolve().parents[2]
+KIN = BASE / "ml" / "kinematics"
+
+SOURCE_DIR = KIN / "processed_trajectories"
+MANIFEST = KIN / "splits" / "participant_split_manifest.csv"
+OUTPUT_DIR = KIN / "synthetic_meander"
+REPORT_DIR = KIN / "reports"
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+REPORT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def calculate_features(df):
+    result = df.copy()
+
+    x = result["x"].to_numpy(dtype=float)
+    y = result["y"].to_numpy(dtype=float)
+    time_ms = result["timestamp_ms"].to_numpy(dtype=float)
+
+    n = len(result)
+    if n < 4:
+        raise ValueError("At least 4 points are required.")
+
+    time_s = time_ms / 1000.0
+    dt = np.diff(time_s)
+    valid = dt > 0
+
+    vx = np.full(n, np.nan)
+    vy = np.full(n, np.nan)
+    ax = np.full(n, np.nan)
+    ay = np.full(n, np.nan)
+    jx = np.full(n, np.nan)
+    jy = np.full(n, np.nan)
+
+    for i in range(1, n):
+        if valid[i - 1]:
+            vx[i] = (x[i] - x[i - 1]) / dt[i - 1]
+            vy[i] = (y[i] - y[i - 1]) / dt[i - 1]
+
+    velocity_time = np.full(n, np.nan)
+    velocity_time[1:] = (time_s[:-1] + time_s[1:]) / 2
+
+    for i in range(2, n):
+        if np.isfinite([vx[i], vx[i-1], vy[i], vy[i-1]]).all():
+            delta_t = velocity_time[i] - velocity_time[i-1]
+            if delta_t > 0:
+                ax[i] = (vx[i] - vx[i-1]) / delta_t
+                ay[i] = (vy[i] - vy[i-1]) / delta_t
+
+    for i in range(3, n):
+        if np.isfinite([ax[i], ax[i-1], ay[i], ay[i-1]]).all():
+            delta_t = time_s[i] - time_s[i-1]
+            if delta_t > 0:
+                jx[i] = (ax[i] - ax[i-1]) / delta_t
+                jy[i] = (ay[i] - ay[i-1]) / delta_t
+
+    result["dt_ms"] = np.r_[np.nan, np.diff(time_ms)]
+    result["interval_valid"] = np.r_[False, valid]
+
+    result["velocity_x"] = vx
+    result["velocity_y"] = vy
+    result["acceleration_x"] = ax
+    result["acceleration_y"] = ay
+    result["jerk_x"] = jx
+    result["jerk_y"] = jy
+
+    result["velocity_magnitude"] = np.hypot(vx, vy)
+    result["acceleration_magnitude"] = np.hypot(ax, ay)
+    result["jerk_magnitude"] = np.hypot(jx, jy)
+
+    return result
+
+
+def spiral_to_meander(df):
+    x = df["x"].to_numpy(dtype=float)
+    y = df["y"].to_numpy(dtype=float)
+
+    cx = float(np.median(x))
+    cy = float(np.median(y))
+
+    radius = np.hypot(x - cx, y - cy)
+    angle = np.unwrap(np.arctan2(y - cy, x - cx))
+
+    if np.std(angle) < 1e-8:
+        raise ValueError("Insufficient angular movement.")
+
+    angle_scaled = (angle - angle.mean()) / (angle.std() + 1e-8)
+
+    trend = np.polyval(
+        np.polyfit(angle_scaled, radius, 2),
+        angle_scaled
+    )
+
+    radial_residual = radius - trend
+
+    # Normalize source drawing progress.
+    cumulative_distance = np.r_[
+        0,
+        np.cumsum(np.hypot(np.diff(x), np.diff(y)))
+    ]
+
+    if cumulative_distance[-1] <= 0:
+        raise ValueError("Invalid source trajectory length.")
+
+    progress = cumulative_distance / cumulative_distance[-1]
+
+    # Create a smooth alternating meander centreline.
+    width = max(float(np.ptp(x)), float(np.ptp(y)), 100.0)
+    amplitude = max(
+        0.25 * float(np.median(radius)),
+        2.0 * float(np.std(radial_residual))
+    )
+
+    cycles = max(2.0, abs(float(angle[-1] - angle[0])) / (2 * np.pi))
+
+    # Retain individual radial irregularities as lateral variation.
+    residual = radial_residual - np.mean(radial_residual)
+
+    new_x = cx + (progress - 0.5) * width
+    new_y = (
+        cy
+        + amplitude * np.sin(2 * np.pi * cycles * progress)
+        + residual
+    )
+
+    new_df = df.copy()
+    new_df["x"] = new_x
+    new_df["y"] = new_y
+
+    synthetic = calculate_features(new_df)
+
+    geometry = {
+        "center_x": cx,
+        "center_y": cy,
+        "meander_width": width,
+        "meander_amplitude": amplitude,
+        "meander_cycles": cycles,
+        "radial_residual_std": float(np.std(residual))
+    }
+
+    return synthetic, geometry
+
+
+def main():
+    manifest = pd.read_csv(MANIFEST)
+
+    required = {"participant_id", "label", "split", "source_file"}
+    missing = required - set(manifest.columns)
+
+    if missing:
+        raise ValueError(f"Manifest missing columns: {sorted(missing)}")
+
+    manifest = manifest[manifest["label"].isin(["PD", "HC"])].copy()
+
+    if manifest["participant_id"].duplicated().any():
+        raise ValueError("Duplicate participant IDs in manifest.")
+
+    summaries = []
+    preview_samples = {"PD": None, "HC": None}
+
+    print("Starting full synthetic Meander generation...")
+    print("Participants in manifest:", len(manifest))
+
+    for _, participant in manifest.iterrows():
+        participant_id = str(participant["participant_id"])
+        label = str(participant["label"])
+        split = str(participant["split"])
+        source_file = SOURCE_DIR / str(participant["source_file"])
+
+        try:
+            if not source_file.is_file():
+                raise FileNotFoundError(f"Source not found: {source_file}")
+
+            original = pd.read_csv(source_file)
+
+            synthetic, geometry = spiral_to_meander(original)
+
+            synthetic["participant_id"] = participant_id
+            synthetic["label"] = label
+            synthetic["data_origin"] = "synthetic_meander_from_spiral"
+            synthetic["source_participant_id"] = participant_id
+            synthetic["source_task"] = "spiral"
+            synthetic["target_task"] = "meander"
+            synthetic["original_split"] = split
+
+            class_folder = "parkinson" if label == "PD" else "healthy"
+            output_folder = OUTPUT_DIR / class_folder
+            output_folder.mkdir(parents=True, exist_ok=True)
+
+            output_file = output_folder / (
+                participant_id + "_synthetic_meander.csv"
+            )
+
+            synthetic.to_csv(output_file, index=False)
+
+            if preview_samples[label] is None:
+                preview_samples[label] = (
+                    original.copy(),
+                    synthetic.copy(),
+                    participant_id
+                )
+
+            summaries.append({
+                "participant_id": participant_id,
+                "label": label,
+                "split": split,
+                "source_file": str(source_file),
+                "synthetic_file": str(output_file),
+                "points": len(synthetic),
+                "valid_intervals": int(synthetic["interval_valid"].sum()),
+                "valid_velocity": int(synthetic["velocity_x"].notna().sum()),
+                "valid_acceleration": int(synthetic["acceleration_x"].notna().sum()),
+                "valid_jerk": int(synthetic["jerk_x"].notna().sum()),
+                **geometry,
+                "status": "PASS",
+                "error": ""
+            })
+
+            print(
+                f"[{len(summaries)}/{len(manifest)}] "
+                f"Created {participant_id} ({label}, {split})"
+            )
+
+        except Exception as exc:
+            summaries.append({
+                "participant_id": participant_id,
+                "label": label,
+                "split": split,
+                "source_file": str(source_file),
+                "synthetic_file": "",
+                "points": 0,
+                "valid_intervals": 0,
+                "valid_velocity": 0,
+                "valid_acceleration": 0,
+                "valid_jerk": 0,
+                "status": "FAILED",
+                "error": str(exc)
+            })
+
+            print(f"[FAILED] {participant_id}: {exc}")
+
+    report = pd.DataFrame(summaries)
+
+    report_file = REPORT_DIR / "synthetic_meander_generation_report.csv"
+    report.to_csv(report_file, index=False)
+
+    available = [
+        label for label in ["PD", "HC"]
+        if preview_samples[label] is not None
+    ]
+
+    if available:
+        fig, axes = plt.subplots(
+            len(available), 2,
+            figsize=(10, 5 * len(available)),
+            squeeze=False
+        )
+
+        for row, label in enumerate(available):
+            original, synthetic, participant_id = preview_samples[label]
+
+            axes[row, 0].plot(original["x"], original["y"], linewidth=0.8)
+            axes[row, 0].set_title(
+                f"Original Spiral - {label} ({participant_id})"
+            )
+            axes[row, 0].set_aspect("equal", adjustable="box")
+            axes[row, 0].invert_yaxis()
+            axes[row, 0].grid(True)
+
+            axes[row, 1].plot(
+                synthetic["x"], synthetic["y"], linewidth=0.8
+            )
+            axes[row, 1].set_title(
+                f"Synthetic Meander - {label} ({participant_id})"
+            )
+            axes[row, 1].set_aspect("equal", adjustable="box")
+            axes[row, 1].invert_yaxis()
+            axes[row, 1].grid(True)
+
+        plt.tight_layout()
+        preview_file = REPORT_DIR / "synthetic_meander_generation_preview.png"
+        plt.savefig(preview_file, dpi=150)
+        plt.close()
+    else:
+        preview_file = None
+
+    passed = int((report["status"] == "PASS").sum())
+    failed = int((report["status"] == "FAILED").sum())
+
+    print("\n========== MEANDER GENERATION SUMMARY ==========")
+    print("Manifest participants:", len(manifest))
+    print("Successfully generated:", passed)
+    print("Failed:", failed)
+    print("PD files:", int(
+        ((report["label"] == "PD") & (report["status"] == "PASS")).sum()
+    ))
+    print("Healthy files:", int(
+        ((report["label"] == "HC") & (report["status"] == "PASS")).sum()
+    ))
+    print("Report:", report_file)
+    print("Preview:", preview_file)
+    print("Output folder:", OUTPUT_DIR)
+
+    if failed:
+        print("\nSome participants failed. Check the report.")
+    else:
+        print("\nAll manifest participants generated successfully.")
+
+
+if __name__ == "__main__":
+    main()
+
+
+==================================================
+FILE: ml\kinematics\recalculate_augmented_features.py
+==================================================
+
+from pathlib import Path
+import numpy as np
+import pandas as pd
+
+# --------------------------------------------------
+# PROJECT PATHS
+# --------------------------------------------------
+
+PROJECT_DIR = Path(__file__).resolve().parents[2]
+
+INPUT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "augmented_spiral"
+)
+
+OUTPUT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "augmented_spiral_features"
+)
+
+REPORT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "reports"
+)
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+REPORT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# --------------------------------------------------
+# FEATURE CALCULATION
+# --------------------------------------------------
+
+def calculate_kinematic_features(df):
+
+    result = df.copy()
+
+    x = result["x"].to_numpy(dtype=float)
+    y = result["y"].to_numpy(dtype=float)
+    time_ms = result["timestamp_ms"].to_numpy(dtype=float)
+
+    n = len(result)
+
+    if n < 4:
+        raise ValueError(
+            "At least 4 trajectory points are required."
+        )
+
+    if not np.isfinite(x).all():
+        raise ValueError("Invalid X coordinates.")
+
+    if not np.isfinite(y).all():
+        raise ValueError("Invalid Y coordinates.")
+
+    if not np.isfinite(time_ms).all():
+        raise ValueError("Invalid timestamps.")
+
+    # Convert milliseconds to seconds
+    time_s = time_ms / 1000.0
+
+    # Calculate time intervals
+    dt = np.diff(time_s)
+
+    # Only positive time intervals are valid
+    valid_intervals = dt > 0
+
+    # Initialize derivatives as unavailable
+    velocity_x = np.full(n, np.nan)
+    velocity_y = np.full(n, np.nan)
+
+    acceleration_x = np.full(n, np.nan)
+    acceleration_y = np.full(n, np.nan)
+
+    jerk_x = np.full(n, np.nan)
+    jerk_y = np.full(n, np.nan)
+
+    # --------------------------------------------------
+    # VELOCITY
+    # --------------------------------------------------
+
+    for i in range(1, n):
+
+        if valid_intervals[i - 1]:
+
+            delta_t = dt[i - 1]
+
+            velocity_x[i] = (
+                (x[i] - x[i - 1]) / delta_t
+            )
+
+            velocity_y[i] = (
+                (y[i] - y[i - 1]) / delta_t
+            )
+
+    # Velocity values represent interval midpoints
+    velocity_time = np.full(n, np.nan)
+
+    velocity_time[1:] = (
+        time_s[:-1] + time_s[1:]
+    ) / 2.0
+
+    # --------------------------------------------------
+    # ACCELERATION
+    # --------------------------------------------------
+
+    for i in range(2, n):
+
+        if (
+            np.isfinite(velocity_x[i])
+            and np.isfinite(velocity_x[i - 1])
+            and np.isfinite(velocity_y[i])
+            and np.isfinite(velocity_y[i - 1])
+        ):
+
+            delta_t = (
+                velocity_time[i] - velocity_time[i - 1]
+            )
+
+            if delta_t > 0:
+
+                acceleration_x[i] = (
+                    (velocity_x[i] - velocity_x[i - 1])
+                    / delta_t
+                )
+
+                acceleration_y[i] = (
+                    (velocity_y[i] - velocity_y[i - 1])
+                    / delta_t
+                )
+
+    # --------------------------------------------------
+    # JERK
+    # --------------------------------------------------
+
+    for i in range(3, n):
+
+        if (
+            np.isfinite(acceleration_x[i])
+            and np.isfinite(acceleration_x[i - 1])
+            and np.isfinite(acceleration_y[i])
+            and np.isfinite(acceleration_y[i - 1])
+        ):
+
+            delta_t = time_s[i] - time_s[i - 1]
+
+            if delta_t > 0:
+
+                jerk_x[i] = (
+                    (acceleration_x[i] - acceleration_x[i - 1])
+                    / delta_t
+                )
+
+                jerk_y[i] = (
+                    (acceleration_y[i] - acceleration_y[i - 1])
+                    / delta_t
+                )
+
+    # --------------------------------------------------
+    # SAVE DERIVATIVE COMPONENTS
+    # --------------------------------------------------
+
+    result["dt_ms"] = np.concatenate(
+        [[np.nan], np.diff(time_ms)]
+    )
+
+    result["interval_valid"] = np.concatenate(
+        [[False], valid_intervals]
+    )
+
+    result["velocity_x"] = velocity_x
+    result["velocity_y"] = velocity_y
+
+    result["acceleration_x"] = acceleration_x
+    result["acceleration_y"] = acceleration_y
+
+    result["jerk_x"] = jerk_x
+    result["jerk_y"] = jerk_y
+
+    # Calculate magnitudes
+    result["velocity_magnitude"] = np.hypot(
+        velocity_x, velocity_y
+    )
+
+    result["acceleration_magnitude"] = np.hypot(
+        acceleration_x, acceleration_y
+    )
+
+    result["jerk_magnitude"] = np.hypot(
+        jerk_x, jerk_y
+    )
+
+    return result
+
+
+# --------------------------------------------------
+# PROCESS ALL AUGMENTED TRAJECTORIES
+# --------------------------------------------------
+
+def main():
+
+    print("=" * 60)
+    print("NEUROSENSE - AUGMENTED KINEMATIC FEATURE CALCULATION")
+    print("=" * 60)
+
+    files = sorted(INPUT_DIR.glob("*.csv"))
+
+    if len(files) != 123:
+        raise ValueError(
+            f"Expected 123 augmented files, found {len(files)}"
+        )
+
+    report_records = []
+
+    for file_path in files:
+
+        try:
+
+            df = pd.read_csv(file_path)
+
+            required_columns = [
+                "x",
+                "y",
+                "timestamp_ms",
+                "participant_id",
+                "label",
+                "data_origin",
+                "augmentation_parent_id",
+                "augmentation_number"
+            ]
+
+            missing = [
+                col for col in required_columns
+                if col not in df.columns
+            ]
+
+            if missing:
+                raise ValueError(
+                    f"Missing columns: {missing}"
+                )
+
+            result = calculate_kinematic_features(df)
+
+            output_file = OUTPUT_DIR / file_path.name
+
+            result.to_csv(output_file, index=False)
+
+            report_records.append({
+                "file": file_path.name,
+                "participant_id": result["participant_id"].iloc[0],
+                "label": result["label"].iloc[0],
+                "trajectory_points": len(result),
+                "valid_intervals": int(
+                    result["interval_valid"].sum()
+                ),
+                "valid_velocity_points": int(
+                    result["velocity_x"].notna().sum()
+                ),
+                "valid_acceleration_points": int(
+                    result["acceleration_x"].notna().sum()
+                ),
+                "valid_jerk_points": int(
+                    result["jerk_x"].notna().sum()
+                ),
+                "status": "PASS"
+            })
+
+        except Exception as error:
+
+            report_records.append({
+                "file": file_path.name,
+                "status": "ERROR",
+                "error": str(error)
+            })
+
+            print(f"ERROR: {file_path.name}: {error}")
+
+    # --------------------------------------------------
+    # SAVE REPORT
+    # --------------------------------------------------
+
+    report = pd.DataFrame(report_records)
+
+    report_file = (
+        REPORT_DIR / "augmented_feature_calculation_report.csv"
+    )
+
+    report.to_csv(report_file, index=False)
+
+    successful = (report["status"] == "PASS").sum()
+    failed = (report["status"] == "ERROR").sum()
+
+    print("\n" + "=" * 60)
+    print("FEATURE CALCULATION SUMMARY")
+    print("=" * 60)
+
+    print("Total augmented trajectories:", len(files))
+    print("Successful:", successful)
+    print("Errors:", failed)
+
+    print("\nOutput folder:")
+    print(OUTPUT_DIR)
+
+    print("\nReport saved:")
+    print(report_file)
+
+    if failed == 0:
+        print("\nAll augmented features calculated successfully.")
+    else:
+        print("\nSome files require investigation.")
+
+
+if __name__ == "__main__":
+    main()
+
+
+==================================================
+FILE: ml\kinematics\validate_dataset.py
+==================================================
+
+from pathlib import Path
+import numpy as np
+import csv
+
+# ============================================================
+# NeuroSense - Kinematic Dataset Validation
+# Dataset: Spiral drawing only
+# Original data is read-only; this script does not modify it.
+# ============================================================
+
+DATA_ROOT = (
+    Path.home()
+    / "Downloads"
+    / "NeuroSense_Datasets"
+    / "1_Dataset_Kinematic_TS_drawing_pone_0327733_s002"
+    / "Dataset"
+    / "Spiral"
+)
+
+OUTPUT_DIR = Path(__file__).parent / "reports"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+EXPECTED_COLUMNS = 9
+
+COLUMN_NAMES = [
+    "Coordinate_x",
+    "Coordinate_y",
+    "Timestamp",
+    "Velocity_x",
+    "Velocity_y",
+    "Acceleration_x",
+    "Acceleration_y",
+    "Jerk_x",
+    "Jerk_y",
+]
+
+
+def validate_file(file_path):
+    """Read and validate one participant's trajectory file."""
+
+    group = "PD" if "_PD_" in file_path.name else "HC"
+
+    try:
+        data = np.loadtxt(file_path, delimiter=",")
+        data = np.atleast_2d(data)
+
+        issues = []
+
+        if data.shape[1] != EXPECTED_COLUMNS:
+            issues.append(f"Wrong column count: {data.shape[1]}")
+
+        if not np.isfinite(data).all():
+            issues.append("Non-finite values found")
+
+        if data.shape[1] >= 3 and len(data) > 1:
+            timestamps = data[:, 2]
+            intervals = np.diff(timestamps)
+
+            duplicate_count = int(np.sum(intervals == 0))
+            backward_count = int(np.sum(intervals < 0))
+
+            if duplicate_count:
+                issues.append(f"{duplicate_count} duplicate timestamp(s)")
+
+            if backward_count:
+                issues.append(f"{backward_count} backward timestamp(s)")
+
+            duration_ms = float(timestamps[-1] - timestamps[0])
+            mean_interval_ms = (
+                float(np.mean(intervals)) if len(intervals) else 0.0
+            )
+        else:
+            duplicate_count = 0
+            backward_count = 0
+            duration_ms = 0.0
+            mean_interval_ms = 0.0
+            issues.append("Insufficient trajectory rows")
+
+        return {
+            "participant": file_path.name[:3],
+            "filename": file_path.name,
+            "group": group,
+            "rows": len(data),
+            "columns": data.shape[1],
+            "duration_seconds": round(duration_ms / 1000, 4),
+            "mean_interval_ms": round(mean_interval_ms, 4),
+            "duplicate_timestamps": duplicate_count,
+            "backward_timestamps": backward_count,
+            "status": "PASS" if not issues else "REVIEW",
+            "issues": "; ".join(issues),
+        }
+
+    except Exception as error:
+        return {
+            "participant": file_path.name[:3],
+            "filename": file_path.name,
+            "group": group,
+            "rows": 0,
+            "columns": 0,
+            "duration_seconds": 0,
+            "mean_interval_ms": 0,
+            "duplicate_timestamps": 0,
+            "backward_timestamps": 0,
+            "status": "ERROR",
+            "issues": str(error),
+        }
+
+
+def main():
+    print("=" * 65)
+    print("NEUROSENSE - KINEMATIC DATASET VALIDATION")
+    print("=" * 65)
+
+    if not DATA_ROOT.exists():
+        print(f"\nDataset folder not found:\n{DATA_ROOT}")
+        return
+
+    files = sorted(DATA_ROOT.glob("*/*.txt"))
+
+    results = [validate_file(file_path) for file_path in files]
+
+    pd_results = [r for r in results if r["group"] == "PD"]
+    hc_results = [r for r in results if r["group"] == "HC"]
+
+    passed = [r for r in results if r["status"] == "PASS"]
+    review = [r for r in results if r["status"] == "REVIEW"]
+    errors = [r for r in results if r["status"] == "ERROR"]
+
+    total_points = sum(r["rows"] for r in results)
+
+    print(f"\nDataset location: {DATA_ROOT}")
+    print(f"Total files: {len(files)}")
+    print(f"Parkinson's participants: {len(pd_results)}")
+    print(f"Healthy participants: {len(hc_results)}")
+    print(f"Total trajectory points: {total_points}")
+
+    print("\n--- Validation Summary ---")
+    print(f"PASS: {len(passed)}")
+    print(f"REVIEW: {len(review)}")
+    print(f"ERROR: {len(errors)}")
+
+    print("\n--- Files Requiring Review ---")
+
+    for result in review + errors:
+        print(
+            f"{result['filename']} | "
+            f"{result['status']} | "
+            f"{result['issues']}"
+        )
+
+    report_path = OUTPUT_DIR / "kinematic_validation_report.csv"
+
+    fieldnames = list(results[0].keys()) if results else []
+
+    with open(report_path, "w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        if fieldnames:
+            writer.writeheader()
+            writer.writerows(results)
+
+    print("\nValidation report saved to:")
+    print(report_path)
+
+    print("\nValidation completed.")
+
+
+if __name__ == "__main__":
+    main()
+
+
+==================================================
+FILE: ml\kinematics\validate_augmentation_v2.py
+==================================================
+
+from pathlib import Path
+import pandas as pd
+import numpy as np
+
+PROJECT_DIR = Path(__file__).resolve().parents[2]
+
+ORIGINAL_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "processed_trajectories"
+)
+
+AUGMENTED_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "augmented_spiral_v2"
+)
+
+REPORT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics" / "reports"
+)
+
+REPORT_DIR.mkdir(parents=True, exist_ok=True)
+
+results = []
+
+for file in sorted(AUGMENTED_DIR.glob("*.csv")):
+
+    df = pd.read_csv(file)
+
+    parent_id = df["augmentation_parent_id"].iloc[0]
+
+    original_file = (
+        ORIGINAL_DIR / f"{parent_id}_processed.csv"
+    )
+
+    original = pd.read_csv(original_file)
+
+    checks = {}
+
+    # 1. Check row count
+    checks["same_row_count"] = (
+        len(df) == len(original)
+    )
+
+    # 2. Check timestamps
+    checks["timestamps_preserved"] = np.allclose(
+        df["timestamp_ms"],
+        original["timestamp_ms"]
+    )
+
+    # 3. Check time intervals
+    checks["dt_preserved"] = np.allclose(
+        df["dt_ms"].fillna(-999),
+        original["dt_ms"].fillna(-999)
+    )
+
+    # 4. Check metadata
+    checks["label_preserved"] = (
+        df["label"].iloc[0] ==
+        original["label"].iloc[0]
+    )
+
+    checks["participant_preserved"] = (
+        parent_id ==
+        original["participant_id"].iloc[0]
+    )
+
+    # 5. Check derivative magnitudes
+    checks["velocity_magnitude_valid"] = np.allclose(
+        df["velocity_magnitude"],
+        np.hypot(df["velocity_x"], df["velocity_y"])
+    )
+
+    checks["acceleration_magnitude_valid"] = np.allclose(
+        df["acceleration_magnitude"],
+        np.hypot(df["acceleration_x"], df["acceleration_y"])
+    )
+
+    checks["jerk_magnitude_valid"] = np.allclose(
+        df["jerk_magnitude"],
+        np.hypot(df["jerk_x"], df["jerk_y"])
+    )
+
+    # 6. Check expected first-row dt_ms NaN
+    checks["expected_dt_nan"] = (
+        pd.isna(df["dt_ms"].iloc[0])
+        and df["dt_ms"].iloc[1:].notna().all()
+    )
+
+    # 7. Check other numeric columns
+    numeric = df.select_dtypes(include=np.number).drop(
+        columns=["dt_ms"],
+        errors="ignore"
+    )
+
+    checks["finite_values"] = np.isfinite(
+        numeric.to_numpy(dtype=float)
+    ).all()
+
+    results.append({
+        "file": file.name,
+        **checks,
+        "overall": all(checks.values())
+    })
+
+# --------------------------------------------------
+# SAVE VALIDATION REPORT
+# --------------------------------------------------
+
+report = pd.DataFrame(results)
+
+report_path = (
+    REPORT_DIR / "augmentation_v2_validation.csv"
+)
+
+report.to_csv(report_path, index=False)
+
+print("=" * 55)
+print("NEUROSENSE - AUGMENTATION V2 VALIDATION")
+print("=" * 55)
+
+print("\nTotal files:", len(report))
+print("Passed:", report["overall"].sum())
+print("Failed:", (~report["overall"]).sum())
+
+print("\nIndividual check results:")
+
+for column in report.columns[1:-1]:
+    print(
+        column,
+        ":",
+        report[column].sum(),
+        "/",
+        len(report)
+    )
+
+print("\nValidation report:")
+print(report_path)
+
+if report["overall"].all():
+    print("\nAll validation checks passed.")
+else:
+    print("\nSome validation checks failed.")
+    print(report.loc[~report["overall"]])
+
+
+==================================================
+FILE: ml\kinematics\augment_spiral.py
+==================================================
+
+from pathlib import Path
+import pandas as pd
+import numpy as np
+import random
+
+# --------------------------------------------------
+# PROJECT PATHS
+# --------------------------------------------------
+
+PROJECT_DIR = Path(__file__).resolve().parents[2]
+
+INPUT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "processed_trajectories"
+)
+
+SPLIT_FILE = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "splits" / "participant_split_manifest.csv"
+)
+
+OUTPUT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "augmented_spiral"
+)
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# --------------------------------------------------
+# AUGMENTATION SETTINGS
+# --------------------------------------------------
+
+RANDOM_SEED = 42
+AUGMENTATIONS_PER_PARTICIPANT = 3
+
+ROTATION_RANGE = (-5.0, 5.0)
+SCALE_RANGE = (0.95, 1.05)
+TRANSLATION_FRACTION = 0.01
+
+random.seed(RANDOM_SEED)
+np.random.seed(RANDOM_SEED)
+
+# --------------------------------------------------
+# LOAD TRAINING PARTICIPANTS ONLY
+# --------------------------------------------------
+
+split_df = pd.read_csv(SPLIT_FILE)
+
+train_participants = split_df[
+    split_df["split"] == "train"
+]
+
+if len(train_participants) != 41:
+    raise ValueError(
+        f"Expected 41 training participants, "
+        f"found {len(train_participants)}"
+    )
+
+generated_files = []
+
+# --------------------------------------------------
+# AUGMENTATION FUNCTION
+# --------------------------------------------------
+
+def augment_trajectory(df):
+
+    x = df["x"].to_numpy(dtype=float)
+    y = df["y"].to_numpy(dtype=float)
+
+    if len(x) < 2:
+        raise ValueError("Trajectory has fewer than 2 points.")
+
+    # Calculate original trajectory centre
+    center_x = np.mean(x)
+    center_y = np.mean(y)
+
+    # Random rotation
+    angle = np.radians(
+        random.uniform(*ROTATION_RANGE)
+    )
+
+    # Random scaling
+    scale = random.uniform(*SCALE_RANGE)
+
+    # Small translations
+    shift_x = random.uniform(
+        -TRANSLATION_FRACTION,
+        TRANSLATION_FRACTION
+    ) * (np.max(x) - np.min(x))
+
+    shift_y = random.uniform(
+        -TRANSLATION_FRACTION,
+        TRANSLATION_FRACTION
+    ) * (np.max(y) - np.min(y))
+
+    # Move coordinates relative to centre
+    x_centered = x - center_x
+    y_centered = y - center_y
+
+    # Apply rotation and scaling
+    new_x = scale * (
+        x_centered * np.cos(angle)
+        - y_centered * np.sin(angle)
+    )
+
+    new_y = scale * (
+        x_centered * np.sin(angle)
+        + y_centered * np.cos(angle)
+    )
+
+    # Restore centre and apply translation
+    new_x = new_x + center_x + shift_x
+    new_y = new_y + center_y + shift_y
+
+    result = pd.DataFrame({
+        "x": new_x,
+        "y": new_y,
+        "timestamp_ms": df["timestamp_ms"].to_numpy()
+    })
+
+    return result, angle, scale, shift_x, shift_y
+
+
+# --------------------------------------------------
+# GENERATE AUGMENTED TRAINING TRAJECTORIES
+# --------------------------------------------------
+
+for _, participant in train_participants.iterrows():
+
+    participant_id = participant["participant_id"]
+    label = participant["label"]
+
+    input_file = (
+        INPUT_DIR / f"{participant_id}_processed.csv"
+    )
+
+    if not input_file.exists():
+        raise FileNotFoundError(input_file)
+
+    original_df = pd.read_csv(input_file)
+
+    required_columns = [
+        "x", "y", "timestamp_ms"
+    ]
+
+    if not all(
+        column in original_df.columns
+        for column in required_columns
+    ):
+        raise ValueError(
+            f"Missing required columns in {input_file.name}"
+        )
+
+    if original_df[required_columns].isnull().any().any():
+        raise ValueError(
+            f"Missing trajectory values in {input_file.name}"
+        )
+
+    for augmentation_number in range(
+        1, AUGMENTATIONS_PER_PARTICIPANT + 1
+    ):
+
+        augmented_df, angle, scale, sx, sy = (
+            augment_trajectory(original_df)
+        )
+
+        augmented_df["participant_id"] = participant_id
+        augmented_df["label"] = label
+        augmented_df["data_origin"] = "synthetic"
+        augmented_df["augmentation_parent_id"] = participant_id
+        augmented_df["augmentation_number"] = augmentation_number
+
+        output_file = (
+            OUTPUT_DIR
+            / f"{participant_id}_aug_{augmentation_number}.csv"
+        )
+
+        augmented_df.to_csv(
+            output_file,
+            index=False
+        )
+
+        generated_files.append({
+            "participant_id": participant_id,
+            "label": label,
+            "augmentation_number": augmentation_number,
+            "rotation_degrees": np.degrees(angle),
+            "scale": scale,
+            "translation_x": sx,
+            "translation_y": sy,
+            "output_file": output_file.name
+        })
+
+
+# --------------------------------------------------
+# SAVE AUGMENTATION REPORT
+# --------------------------------------------------
+
+report = pd.DataFrame(generated_files)
+
+report_file = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "reports" / "spiral_augmentation_report.csv"
+)
+
+report_file.parent.mkdir(parents=True, exist_ok=True)
+
+report.to_csv(report_file, index=False)
+
+print("=" * 55)
+print("NEUROSENSE - SPIRAL DATA AUGMENTATION")
+print("=" * 55)
+
+print("\nOriginal training participants:",
+      len(train_participants))
+
+print("Augmentations per participant:",
+      AUGMENTATIONS_PER_PARTICIPANT)
+
+print("Synthetic trajectories generated:",
+      len(report))
+
+print("\nSynthetic class distribution:")
+print(report["label"].value_counts())
+
+print("\nAugmented data saved in:")
+print(OUTPUT_DIR)
+
+print("\nAugmentation report saved in:")
+print(report_file)
+
+print("\nAugmentation completed successfully.")
+
+
+==================================================
+FILE: ml\kinematics\augment_spiral_v2.py
+==================================================
+
+from pathlib import Path
+import pandas as pd
+import numpy as np
+
+# --------------------------------------------------
+# PROJECT PATHS
+# --------------------------------------------------
+
+PROJECT_DIR = Path(__file__).resolve().parents[2]
+
+INPUT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "processed_trajectories"
+)
+
+SPLIT_FILE = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "splits" / "participant_split_manifest.csv"
+)
+
+OUTPUT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics"
+    / "augmented_spiral_v2"
+)
+
+REPORT_DIR = (
+    PROJECT_DIR / "ml" / "kinematics" / "reports"
+)
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+REPORT_DIR.mkdir(parents=True, exist_ok=True)
+
+# --------------------------------------------------
+# AUGMENTATION SETTINGS
+# --------------------------------------------------
+
+RANDOM_SEED = 42
+AUGMENTATIONS_PER_PARTICIPANT = 3
+
+ROTATION_RANGE = (-5.0, 5.0)
+SCALE_RANGE = (0.95, 1.05)
+TRANSLATION_FRACTION = 0.01
+
+rng = np.random.default_rng(RANDOM_SEED)
+
+# --------------------------------------------------
+# COLUMN DEFINITIONS
+# --------------------------------------------------
+
+REQUIRED_COLUMNS = [
+    "x", "y", "timestamp_ms",
+    "velocity_x", "velocity_y",
+    "acceleration_x", "acceleration_y",
+    "jerk_x", "jerk_y",
+    "velocity_magnitude",
+    "acceleration_magnitude",
+    "jerk_magnitude",
+    "participant_id", "label"
+]
+
+VECTOR_PAIRS = [
+    ("velocity_x", "velocity_y"),
+    ("acceleration_x", "acceleration_y"),
+    ("jerk_x", "jerk_y")
+]
+
+# --------------------------------------------------
+# LOAD TRAINING PARTICIPANTS ONLY
+# --------------------------------------------------
+
+split_df = pd.read_csv(SPLIT_FILE)
+
+train_participants = split_df[
+    split_df["split"] == "train"
+].copy()
+
+if len(train_participants) != 41:
+    raise ValueError(
+        f"Expected 41 training participants, "
+        f"found {len(train_participants)}"
+    )
+
+generated_files = []
+
+# --------------------------------------------------
+# GEOMETRIC TRANSFORMATION
+# --------------------------------------------------
+
+def rotate_and_scale(vx, vy, rotation, scale):
+
+    cosine = np.cos(rotation)
+    sine = np.sin(rotation)
+
+    new_vx = scale * (
+        vx * cosine - vy * sine
+    )
+
+    new_vy = scale * (
+        vx * sine + vy * cosine
+    )
+
+    return new_vx, new_vy
+
+
+def augment_trajectory(df):
+
+    result = df.copy()
+
+    # Random transformation parameters
+    angle_degrees = rng.uniform(*ROTATION_RANGE)
+    angle = np.radians(angle_degrees)
+
+    scale = rng.uniform(*SCALE_RANGE)
+
+    # Original positions
+    x = df["x"].to_numpy(dtype=float)
+    y = df["y"].to_numpy(dtype=float)
+
+    if len(x) < 2:
+        raise ValueError("Trajectory has fewer than 2 points.")
+
+    # Trajectory centre
+    center_x = np.mean(x)
+    center_y = np.mean(y)
+
+    # Small translations
+    shift_x = rng.uniform(
+        -TRANSLATION_FRACTION,
+        TRANSLATION_FRACTION
+    ) * (np.max(x) - np.min(x))
+
+    shift_y = rng.uniform(
+        -TRANSLATION_FRACTION,
+        TRANSLATION_FRACTION
+    ) * (np.max(y) - np.min(y))
+
+    # Transform positions
+    centered_x = x - center_x
+    centered_y = y - center_y
+
+    new_x, new_y = rotate_and_scale(
+        centered_x,
+        centered_y,
+        angle,
+        scale
+    )
+
+    result["x"] = new_x + center_x + shift_x
+    result["y"] = new_y + center_y + shift_y
+
+    # Transform velocity, acceleration and jerk
+    for col_x, col_y in VECTOR_PAIRS:
+
+        vx = df[col_x].to_numpy(dtype=float)
+        vy = df[col_y].to_numpy(dtype=float)
+
+        transformed_x, transformed_y = (
+            rotate_and_scale(
+                vx,
+                vy,
+                angle,
+                scale
+            )
+        )
+
+        result[col_x] = transformed_x
+        result[col_y] = transformed_y
+
+    # Recalculate derivative magnitudes
+    result["velocity_magnitude"] = np.hypot(
+        result["velocity_x"],
+        result["velocity_y"]
+    )
+
+    result["acceleration_magnitude"] = np.hypot(
+        result["acceleration_x"],
+        result["acceleration_y"]
+    )
+
+    result["jerk_magnitude"] = np.hypot(
+        result["jerk_x"],
+        result["jerk_y"]
+    )
+
+    return result, angle_degrees, scale, shift_x, shift_y
+
+
+# --------------------------------------------------
+# GENERATE AUGMENTED TRAJECTORIES
+# --------------------------------------------------
+
+for _, participant in train_participants.iterrows():
+
+    participant_id = participant["participant_id"]
+    label = participant["label"]
+
+    input_file = (
+        INPUT_DIR / f"{participant_id}_processed.csv"
+    )
+
+    if not input_file.exists():
+        raise FileNotFoundError(input_file)
+
+    original_df = pd.read_csv(input_file)
+
+    missing_columns = [
+        col for col in REQUIRED_COLUMNS
+        if col not in original_df.columns
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            f"{input_file.name} is missing: {missing_columns}"
+        )
+
+    numeric_columns = [
+        "x", "y", "timestamp_ms",
+        "velocity_x", "velocity_y",
+        "acceleration_x", "acceleration_y",
+        "jerk_x", "jerk_y"
+    ]
+
+    numeric_values = original_df[
+        numeric_columns
+    ].to_numpy(dtype=float)
+
+    if not np.isfinite(numeric_values).all():
+        raise ValueError(
+            f"Non-finite values found in {input_file.name}"
+        )
+
+    for augmentation_number in range(
+        1, AUGMENTATIONS_PER_PARTICIPANT + 1
+    ):
+
+        augmented_df, angle, scale, sx, sy = (
+            augment_trajectory(original_df)
+        )
+
+        augmented_df["data_origin"] = "synthetic"
+        augmented_df["augmentation_parent_id"] = participant_id
+        augmented_df["augmentation_number"] = augmentation_number
+        augmented_df["augmentation_split"] = "train"
+
+        output_file = (
+            OUTPUT_DIR
+            / f"{participant_id}_aug_{augmentation_number}.csv"
+        )
+
+        augmented_df.to_csv(
+            output_file,
+            index=False
+        )
+
+        generated_files.append({
+            "participant_id": participant_id,
+            "label": label,
+            "augmentation_number": augmentation_number,
+            "rotation_degrees": angle,
+            "scale": scale,
+            "translation_x": sx,
+            "translation_y": sy,
+            "output_file": output_file.name
+        })
+
+
+# --------------------------------------------------
+# SAVE REPORT
+# --------------------------------------------------
+
+report = pd.DataFrame(generated_files)
+
+report_file = (
+    REPORT_DIR / "spiral_augmentation_v2_report.csv"
+)
+
+report.to_csv(report_file, index=False)
+
+print("=" * 55)
+print("NEUROSENSE - SPIRAL AUGMENTATION V2")
+print("=" * 55)
+
+print("\nOriginal training participants:",
+      len(train_participants))
+
+print("Augmentations per participant:",
+      AUGMENTATIONS_PER_PARTICIPANT)
+
+print("Synthetic trajectories generated:",
+      len(report))
+
+print("\nClass distribution:")
+print(report["label"].value_counts())
+
+print("\nOutput directory:")
+print(OUTPUT_DIR)
+
+print("\nReport:")
+print(report_file)
+
+print("\nAugmentation completed successfully.")

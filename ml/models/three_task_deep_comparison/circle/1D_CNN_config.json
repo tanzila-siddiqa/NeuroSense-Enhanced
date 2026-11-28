@@ -1,0 +1,12 @@
+{
+    "task": "circle",
+    "architecture": "1D-CNN",
+    "sequence_length": 128,
+    "input_channels": 9,
+    "hidden_size": 32,
+    "dropout": 0.3,
+    "seed": 42,
+    "best_epoch": 1,
+    "best_validation_loss": 0.7155581116676331,
+    "checkpoint": "C:\\Users\\Tanzila\\Desktop\\App related docs\\NeuroSense project experiments\\NeuroSense-project\\ml\\models\\three_task_deep_comparison\\circle\\1D_CNN_best.pt"
+}

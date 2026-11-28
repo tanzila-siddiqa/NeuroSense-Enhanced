@@ -1,0 +1,10 @@
+participant_id,source_file,data_origin,task,true_label,predicted_label,predicted_probability,threshold
+029_HC_SPIR_R,ml\kinematics\synthetic_meander\healthy\029_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,meander,0,0,0.1122698113322258,0.5
+037_HC_SPIR_R,ml\kinematics\synthetic_meander\healthy\037_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,meander,0,0,0.00700382562354207,0.5
+047_HC_SPIR_R,ml\kinematics\synthetic_meander\healthy\047_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,meander,0,0,0.1249014139175415,0.5
+053_HC_SPIR_R,ml\kinematics\synthetic_meander\healthy\053_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,meander,0,1,0.5341368317604065,0.5
+054_HC_SPIR_R,ml\kinematics\synthetic_meander\healthy\054_HC_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,meander,0,0,0.02351987548172474,0.5
+001_PD_SPIR_R,ml\kinematics\synthetic_meander\parkinson\001_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,meander,1,1,0.8010479807853699,0.5
+004_PD_SPIR_R,ml\kinematics\synthetic_meander\parkinson\004_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,meander,1,1,0.996032178401947,0.5
+021_PD_SPIR_R,ml\kinematics\synthetic_meander\parkinson\021_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,meander,1,1,1.0,0.5
+024_PD_SPIR_R,ml\kinematics\synthetic_meander\parkinson\024_PD_SPIR_R_synthetic_meander.csv,synthetic_from_spiral,meander,1,1,0.9762301445007324,0.5

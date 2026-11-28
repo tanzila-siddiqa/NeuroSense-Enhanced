@@ -1,0 +1,78 @@
+{
+    "task": "spiral",
+    "architecture": "vgg16",
+    "validation": {
+        "accuracy": 1.0,
+        "precision": 1.0,
+        "sensitivity": 1.0,
+        "recall": 1.0,
+        "specificity": 1.0,
+        "balanced_accuracy": 1.0,
+        "f1": 1.0,
+        "roc_auc": 1.0,
+        "brier_score": 0.0059039002265128026,
+        "confusion_matrix": [
+            [
+                20,
+                0
+            ],
+            [
+                0,
+                20
+            ]
+        ],
+        "n_images": 40,
+        "n_participants": 10,
+        "confidence_intervals_95": {
+            "accuracy": {
+                "lower_95": 1.0,
+                "upper_95": 1.0
+            },
+            "sensitivity": {
+                "lower_95": 1.0,
+                "upper_95": 1.0
+            },
+            "specificity": {
+                "lower_95": 1.0,
+                "upper_95": 1.0
+            }
+        }
+    },
+    "test": {
+        "accuracy": 0.8,
+        "precision": 0.6666666666666666,
+        "sensitivity": 1.0,
+        "recall": 1.0,
+        "specificity": 0.6666666666666666,
+        "balanced_accuracy": 0.8333333333333333,
+        "f1": 0.8,
+        "roc_auc": 1.0,
+        "brier_score": 0.1766003764396567,
+        "confusion_matrix": [
+            [
+                16,
+                8
+            ],
+            [
+                0,
+                16
+            ]
+        ],
+        "n_images": 40,
+        "n_participants": 10,
+        "confidence_intervals_95": {
+            "accuracy": {
+                "lower_95": 0.6,
+                "upper_95": 1.0
+            },
+            "sensitivity": {
+                "lower_95": 1.0,
+                "upper_95": 1.0
+            },
+            "specificity": {
+                "lower_95": 0.3333333333333333,
+                "upper_95": 1.0
+            }
+        }
+    }
+}

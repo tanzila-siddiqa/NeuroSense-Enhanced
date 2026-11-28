@@ -1,0 +1,920 @@
+
+
+========== SEQUENCE_LENGTH (Line 106) ==========
+
+SEED = 42
+
+SEQUENCE_LENGTH = 128
+INPUT_CHANNELS = 9
+
+BATCH_SIZE = 16
+MAX_EPOCHS = 80
+PATIENCE = 12
+
+LEARNING_RATE = 0.001
+WEIGHT_DECAY = 0.01
+
+CLASSIFICATION_THRESHOLD = 0.5
+
+HIDDEN_SIZE = 32
+DROPOUT = 0.30
+
+
+========== SEQUENCE_LENGTH (Line 236) ==========
+            "Expected a 3-dimensional sequence array."
+        )
+
+    if X.shape[1] != SEQUENCE_LENGTH:
+        raise ValueError(
+            f"Expected sequence length {SEQUENCE_LENGTH}, "
+            f"received {X.shape[1]}."
+        )
+
+    if X.shape[2] != INPUT_CHANNELS:
+        raise ValueError(
+            f"Expected {INPUT_CHANNELS} channels, "
+            f"received {X.shape[2]}."
+        )
+
+    if X.shape[0] != len(metadata):
+        raise ValueError(
+
+
+========== SEQUENCE_LENGTH (Line 238) ==========
+
+    if X.shape[1] != SEQUENCE_LENGTH:
+        raise ValueError(
+            f"Expected sequence length {SEQUENCE_LENGTH}, "
+            f"received {X.shape[1]}."
+        )
+
+    if X.shape[2] != INPUT_CHANNELS:
+        raise ValueError(
+            f"Expected {INPUT_CHANNELS} channels, "
+            f"received {X.shape[2]}."
+        )
+
+    if X.shape[0] != len(metadata):
+        raise ValueError(
+            "Number of sequences does not match "
+            "number of metadata records."
+
+
+========== SEQUENCE_LENGTH (Line 633) ==========
+    
+    def forward(self, x):
+
+        # Input shape: [batch, sequence_length, channels]
+
+        if self.architecture in [
+            "LSTM",
+            "BiLSTM",
+            "GRU"
+        ]:
+
+            # Get the encoder output and hidden state.
+            _, state = self.encoder(x)
+
+            # LSTM returns (hidden_state, cell_state).
+            # GRU returns only hidden_state.
+            hidden = (
+
+
+========== SEQUENCE_LENGTH (Line 1279) ==========
+
+        "architecture": architecture,
+
+        "sequence_length": SEQUENCE_LENGTH,
+
+        "input_channels": INPUT_CHANNELS,
+
+        "hidden_size": HIDDEN_SIZE,
+
+        "dropout": DROPOUT,
+
+        "seed": SEED,
+
+        "best_epoch": best_epoch,
+
+        "best_validation_loss": best_val_loss,
+
+
+
+========== SEQUENCE_LENGTH (Line 1896) ==========
+
+        "total_training_runs": 18,
+
+        "sequence_length": SEQUENCE_LENGTH,
+
+        "input_channels": INPUT_CHANNELS,
+
+        "batch_size": BATCH_SIZE,
+
+        "maximum_epochs": MAX_EPOCHS,
+
+        "early_stopping_patience": PATIENCE,
+
+        "learning_rate": LEARNING_RATE,
+
+        "weight_decay": WEIGHT_DECAY,
+
+
+
+========== INPUT_CHANNELS (Line 107) ==========
+SEED = 42
+
+SEQUENCE_LENGTH = 128
+INPUT_CHANNELS = 9
+
+BATCH_SIZE = 16
+MAX_EPOCHS = 80
+PATIENCE = 12
+
+LEARNING_RATE = 0.001
+WEIGHT_DECAY = 0.01
+
+CLASSIFICATION_THRESHOLD = 0.5
+
+HIDDEN_SIZE = 32
+DROPOUT = 0.30
+
+
+
+========== INPUT_CHANNELS (Line 242) ==========
+            f"received {X.shape[1]}."
+        )
+
+    if X.shape[2] != INPUT_CHANNELS:
+        raise ValueError(
+            f"Expected {INPUT_CHANNELS} channels, "
+            f"received {X.shape[2]}."
+        )
+
+    if X.shape[0] != len(metadata):
+        raise ValueError(
+            "Number of sequences does not match "
+            "number of metadata records."
+        )
+
+    missing_columns = [
+        col for col in REQUIRED_METADATA_COLUMNS
+
+
+========== INPUT_CHANNELS (Line 244) ==========
+
+    if X.shape[2] != INPUT_CHANNELS:
+        raise ValueError(
+            f"Expected {INPUT_CHANNELS} channels, "
+            f"received {X.shape[2]}."
+        )
+
+    if X.shape[0] != len(metadata):
+        raise ValueError(
+            "Number of sequences does not match "
+            "number of metadata records."
+        )
+
+    missing_columns = [
+        col for col in REQUIRED_METADATA_COLUMNS
+        if col not in metadata.columns
+    ]
+
+
+========== INPUT_CHANNELS (Line 492) ==========
+    def __init__(
+        self,
+        architecture,
+        input_channels=INPUT_CHANNELS,
+        hidden_size=HIDDEN_SIZE,
+        dropout=DROPOUT
+    ):
+
+        super().__init__()
+
+        self.architecture = architecture
+
+        if architecture == "LSTM":
+
+            self.encoder = nn.LSTM(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+
+
+========== INPUT_CHANNELS (Line 504) ==========
+        if architecture == "LSTM":
+
+            self.encoder = nn.LSTM(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True
+            )
+
+            output_size = hidden_size
+
+        elif architecture == "BiLSTM":
+
+            self.encoder = nn.LSTM(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True,
+                bidirectional=True
+
+
+========== INPUT_CHANNELS (Line 514) ==========
+        elif architecture == "BiLSTM":
+
+            self.encoder = nn.LSTM(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True,
+                bidirectional=True
+            )
+
+            output_size = hidden_size * 2
+
+        elif architecture == "GRU":
+
+            self.encoder = nn.GRU(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True
+
+
+========== INPUT_CHANNELS (Line 525) ==========
+        elif architecture == "GRU":
+
+            self.encoder = nn.GRU(
+                input_size=input_channels,
+                hidden_size=hidden_size,
+                batch_first=True
+            )
+
+            output_size = hidden_size
+
+        elif architecture == "1D-CNN":
+
+            self.encoder = nn.Sequential(
+
+                nn.Conv1d(
+                    input_channels,
+                    32,
+
+
+========== INPUT_CHANNELS (Line 537) ==========
+            self.encoder = nn.Sequential(
+
+                nn.Conv1d(
+                    input_channels,
+                    32,
+                    kernel_size=5,
+                    padding=2
+                ),
+
+                nn.BatchNorm1d(32),
+                nn.ReLU(),
+                nn.MaxPool1d(2),
+
+                nn.Conv1d(
+                    32,
+                    64,
+                    kernel_size=3,
+
+
+========== INPUT_CHANNELS (Line 568) ==========
+            self.cnn = nn.Sequential(
+
+                nn.Conv1d(
+                    input_channels,
+                    32,
+                    kernel_size=5,
+                    padding=2
+                ),
+
+                nn.ReLU(),
+                nn.MaxPool1d(2),
+
+                nn.Conv1d(
+                    32,
+                    64,
+                    kernel_size=3,
+                    padding=1
+
+
+========== INPUT_CHANNELS (Line 884) ==========
+
+    train_flat = task_X[
+        train_idx
+    ].reshape(-1, INPUT_CHANNELS)
+
+    scaler.fit(train_flat)
+
+    def transform_sequences(indices):
+
+        raw = task_X[indices]
+
+        n, seq_len, channels = raw.shape
+
+        transformed = scaler.transform(
+            raw.reshape(-1, channels)
+        )
+
+
+
+========== INPUT_CHANNELS (Line 1281) ==========
+
+        "sequence_length": SEQUENCE_LENGTH,
+
+        "input_channels": INPUT_CHANNELS,
+
+        "hidden_size": HIDDEN_SIZE,
+
+        "dropout": DROPOUT,
+
+        "seed": SEED,
+
+        "best_epoch": best_epoch,
+
+        "best_validation_loss": best_val_loss,
+
+        "checkpoint": str(checkpoint_path)
+    }
+
+
+========== INPUT_CHANNELS (Line 1898) ==========
+
+        "sequence_length": SEQUENCE_LENGTH,
+
+        "input_channels": INPUT_CHANNELS,
+
+        "batch_size": BATCH_SIZE,
+
+        "maximum_epochs": MAX_EPOCHS,
+
+        "early_stopping_patience": PATIENCE,
+
+        "learning_rate": LEARNING_RATE,
+
+        "weight_decay": WEIGHT_DECAY,
+
+        "optimizer": "AdamW",
+
+
+
+========== BATCH_SIZE (Line 109) ==========
+SEQUENCE_LENGTH = 128
+INPUT_CHANNELS = 9
+
+BATCH_SIZE = 16
+MAX_EPOCHS = 80
+PATIENCE = 12
+
+LEARNING_RATE = 0.001
+WEIGHT_DECAY = 0.01
+
+CLASSIFICATION_THRESHOLD = 0.5
+
+HIDDEN_SIZE = 32
+DROPOUT = 0.30
+
+DEVICE = torch.device("cpu")
+
+
+
+========== BATCH_SIZE (Line 978) ==========
+
+    return DataLoader(
+        dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=shuffle,
+        generator=generator,
+        num_workers=0
+    )
+
+
+def evaluate_loss(model, loader, criterion):
+
+    model.eval()
+
+    total_loss = 0.0
+    total_samples = 0
+
+
+
+========== BATCH_SIZE (Line 1900) ==========
+
+        "input_channels": INPUT_CHANNELS,
+
+        "batch_size": BATCH_SIZE,
+
+        "maximum_epochs": MAX_EPOCHS,
+
+        "early_stopping_patience": PATIENCE,
+
+        "learning_rate": LEARNING_RATE,
+
+        "weight_decay": WEIGHT_DECAY,
+
+        "optimizer": "AdamW",
+
+        "loss": "BCEWithLogitsLoss",
+
+
+
+========== MAX_EPOCHS (Line 110) ==========
+INPUT_CHANNELS = 9
+
+BATCH_SIZE = 16
+MAX_EPOCHS = 80
+PATIENCE = 12
+
+LEARNING_RATE = 0.001
+WEIGHT_DECAY = 0.01
+
+CLASSIFICATION_THRESHOLD = 0.5
+
+HIDDEN_SIZE = 32
+DROPOUT = 0.30
+
+DEVICE = torch.device("cpu")
+
+EXPECTED_TASK_COUNTS = {
+
+
+========== MAX_EPOCHS (Line 1120) ==========
+    best_epoch = 0
+    epochs_without_improvement = 0
+
+    for epoch in range(1, MAX_EPOCHS + 1):
+
+        model.train()
+
+        running_loss = 0.0
+        sample_count = 0
+
+        for batch_X, batch_y in train_loader:
+
+            batch_X = batch_X.to(DEVICE)
+            batch_y = batch_y.to(DEVICE)
+
+            optimizer.zero_grad()
+
+
+
+========== MAX_EPOCHS (Line 1176) ==========
+
+        print(
+            f"[{task.upper()} | {architecture}] "
+            f"Epoch {epoch:02d}/{MAX_EPOCHS} "
+            f"| Train Loss: {train_loss:.5f} "
+            f"| Val Loss: {val_loss:.5f}"
+        )
+
+        # Save checkpoint with lowest validation loss.
+
+        if val_loss < best_val_loss - 1e-5:
+
+            best_val_loss = val_loss
+            best_epoch = epoch
+
+            epochs_without_improvement = 0
+
+
+
+========== MAX_EPOCHS (Line 1902) ==========
+
+        "batch_size": BATCH_SIZE,
+
+        "maximum_epochs": MAX_EPOCHS,
+
+        "early_stopping_patience": PATIENCE,
+
+        "learning_rate": LEARNING_RATE,
+
+        "weight_decay": WEIGHT_DECAY,
+
+        "optimizer": "AdamW",
+
+        "loss": "BCEWithLogitsLoss",
+
+        "threshold": CLASSIFICATION_THRESHOLD,
+
+
+
+========== PATIENCE (Line 111) ==========
+
+BATCH_SIZE = 16
+MAX_EPOCHS = 80
+PATIENCE = 12
+
+LEARNING_RATE = 0.001
+WEIGHT_DECAY = 0.01
+
+CLASSIFICATION_THRESHOLD = 0.5
+
+HIDDEN_SIZE = 32
+DROPOUT = 0.30
+
+DEVICE = torch.device("cpu")
+
+EXPECTED_TASK_COUNTS = {
+    "spiral": 58,
+
+
+========== PATIENCE (Line 1199) ==========
+
+            epochs_without_improvement += 1
+
+        if epochs_without_improvement >= PATIENCE:
+
+            print(
+                f"[EARLY STOPPING] {architecture} "
+                f"stopped at epoch {epoch}."
+            )
+
+            break
+
+    if best_epoch == 0:
+        raise RuntimeError(
+            f"No valid checkpoint generated for "
+            f"{task} / {architecture}."
+        )
+
+
+========== PATIENCE (Line 1904) ==========
+
+        "maximum_epochs": MAX_EPOCHS,
+
+        "early_stopping_patience": PATIENCE,
+
+        "learning_rate": LEARNING_RATE,
+
+        "weight_decay": WEIGHT_DECAY,
+
+        "optimizer": "AdamW",
+
+        "loss": "BCEWithLogitsLoss",
+
+        "threshold": CLASSIFICATION_THRESHOLD,
+
+        "score_weights": SCORE_WEIGHTS,
+
+
+
+========== LEARNING_RATE (Line 113) ==========
+MAX_EPOCHS = 80
+PATIENCE = 12
+
+LEARNING_RATE = 0.001
+WEIGHT_DECAY = 0.01
+
+CLASSIFICATION_THRESHOLD = 0.5
+
+HIDDEN_SIZE = 32
+DROPOUT = 0.30
+
+DEVICE = torch.device("cpu")
+
+EXPECTED_TASK_COUNTS = {
+    "spiral": 58,
+    "circle": 58,
+    "meander": 58,
+
+
+========== LEARNING_RATE (Line 1105) ==========
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=LEARNING_RATE,
+        weight_decay=WEIGHT_DECAY
+    )
+
+    checkpoint_path = (
+        data["task_model_dir"]
+        / f"{architecture.replace('-', '_')}_best.pt"
+    )
+
+    history = []
+
+    best_val_loss = float("inf")
+    best_epoch = 0
+    epochs_without_improvement = 0
+
+
+========== LEARNING_RATE (Line 1906) ==========
+
+        "early_stopping_patience": PATIENCE,
+
+        "learning_rate": LEARNING_RATE,
+
+        "weight_decay": WEIGHT_DECAY,
+
+        "optimizer": "AdamW",
+
+        "loss": "BCEWithLogitsLoss",
+
+        "threshold": CLASSIFICATION_THRESHOLD,
+
+        "score_weights": SCORE_WEIGHTS,
+
+        "standardization": (
+            "StandardScaler fitted exclusively "
+
+
+========== WEIGHT_DECAY (Line 114) ==========
+PATIENCE = 12
+
+LEARNING_RATE = 0.001
+WEIGHT_DECAY = 0.01
+
+CLASSIFICATION_THRESHOLD = 0.5
+
+HIDDEN_SIZE = 32
+DROPOUT = 0.30
+
+DEVICE = torch.device("cpu")
+
+EXPECTED_TASK_COUNTS = {
+    "spiral": 58,
+    "circle": 58,
+    "meander": 58,
+}
+
+
+========== WEIGHT_DECAY (Line 1106) ==========
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=LEARNING_RATE,
+        weight_decay=WEIGHT_DECAY
+    )
+
+    checkpoint_path = (
+        data["task_model_dir"]
+        / f"{architecture.replace('-', '_')}_best.pt"
+    )
+
+    history = []
+
+    best_val_loss = float("inf")
+    best_epoch = 0
+    epochs_without_improvement = 0
+
+
+
+========== WEIGHT_DECAY (Line 1908) ==========
+
+        "learning_rate": LEARNING_RATE,
+
+        "weight_decay": WEIGHT_DECAY,
+
+        "optimizer": "AdamW",
+
+        "loss": "BCEWithLogitsLoss",
+
+        "threshold": CLASSIFICATION_THRESHOLD,
+
+        "score_weights": SCORE_WEIGHTS,
+
+        "standardization": (
+            "StandardScaler fitted exclusively "
+            "on training sequences per task"
+        ),
+
+
+========== SCORE_WEIGHTS (Line 135) ==========
+    "test": 9,
+}
+
+SCORE_WEIGHTS = {
+    "sensitivity": 0.20,
+    "specificity": 0.20,
+    "balanced_accuracy": 0.15,
+    "roc_auc": 0.15,
+    "f1_score": 0.10,
+    "brier_skill": 0.10,
+    "accuracy": 0.05,
+    "precision": 0.05,
+}
+
+REQUIRED_METADATA_COLUMNS = [
+    "participant_id",
+    "label",
+
+
+========== SCORE_WEIGHTS (Line 808) ==========
+    if np.isfinite(auc):
+
+        weighted_score = sum(
+            SCORE_WEIGHTS[key] * metrics[key]
+            for key in SCORE_WEIGHTS
+        )
+
+    else:
+
+        weighted_score = float("nan")
+
+    metrics["weighted_validation_score"] = float(
+        weighted_score
+    )
+
+    return metrics, predictions
+
+
+
+========== SCORE_WEIGHTS (Line 809) ==========
+
+        weighted_score = sum(
+            SCORE_WEIGHTS[key] * metrics[key]
+            for key in SCORE_WEIGHTS
+        )
+
+    else:
+
+        weighted_score = float("nan")
+
+    metrics["weighted_validation_score"] = float(
+        weighted_score
+    )
+
+    return metrics, predictions
+
+
+
+
+========== SCORE_WEIGHTS (Line 1916) ==========
+
+        "threshold": CLASSIFICATION_THRESHOLD,
+
+        "score_weights": SCORE_WEIGHTS,
+
+        "standardization": (
+            "StandardScaler fitted exclusively "
+            "on training sequences per task"
+        ),
+
+        "selection": (
+            "Highest weighted validation score "
+            "among best-validation-loss checkpoints"
+        ),
+
+        "synthetic_data_note": (
+            "Circle and meander synthetic provenance "
+
+
+========== def validate_dataset (Line 204) ==========
+# 3. DATASET VALIDATION
+# ============================================================
+
+def validate_dataset():
+
+    print("\n" + "=" * 70)
+    print("STEP 1: DATASET VALIDATION")
+    print("=" * 70)
+
+    if not ARRAY_PATH.exists():
+        raise FileNotFoundError(
+            f"Dataset array not found: {ARRAY_PATH}"
+        )
+
+    if not METADATA_PATH.exists():
+        raise FileNotFoundError(
+            f"Metadata file not found: {METADATA_PATH}"
+
+
+========== def check_participant_leakage (Line 450) ==========
+# 4. PARTICIPANT-LEVEL LEAKAGE CHECK
+# ============================================================
+
+def check_participant_leakage(metadata):
+
+    print("\n" + "=" * 70)
+    print("STEP 2: PARTICIPANT-LEVEL LEAKAGE CHECK")
+    print("=" * 70)
+
+    participant_splits = (
+        metadata.groupby("participant_id")["split"]
+        .nunique()
+    )
+
+    leaked_participants = participant_splits[
+        participant_splits > 1
+    ]
+
+
+========== class KinematicClassifier (Line 487) ==========
+# 5. DEEP LEARNING ARCHITECTURES
+# ============================================================
+
+class KinematicClassifier(nn.Module):
+
+    def __init__(
+        self,
+        architecture,
+        input_channels=INPUT_CHANNELS,
+        hidden_size=HIDDEN_SIZE,
+        dropout=DROPOUT
+    ):
+
+        super().__init__()
+
+        self.architecture = architecture
+
+
+
+========== def prepare_task_data (Line 827) ==========
+# 7. DATA PREPARATION
+# ============================================================
+
+def prepare_task_data(X, metadata, task):
+
+    print("\nPreparing task:", task.upper())
+
+    task_indices = metadata.index[
+        metadata["task"] == task
+    ].to_numpy()
+
+    task_metadata = metadata.loc[
+        task_indices
+    ].reset_index(drop=True)
+
+    task_X = X[task_indices]
+
+
+
+========== def train_one_model (Line 1042) ==========
+# 9. TRAIN ONE MODEL
+# ============================================================
+
+def train_one_model(
+    task,
+    architecture,
+    data
+):
+
+    set_seed(SEED)
+
+    print("\n" + "-" * 70)
+
+    print(
+        f"TRAINING: {task.upper()} | {architecture}"
+    )
+
+
+
+========== def run_task_experiments (Line 1323) ==========
+# 10. TRAIN ALL SIX ARCHITECTURES FOR ONE TASK
+# ============================================================
+
+def run_task_experiments(task, X, metadata):
+
+    print("\n\n" + "=" * 70)
+
+    print(
+        f"STARTING TASK: {task.upper()}"
+    )
+
+    print("=" * 70)
+
+    data = prepare_task_data(
+        X,
+        metadata,
+        task
+
+
+========== def evaluate_selected_model (Line 1456) ==========
+# 11. FINAL TEST EVALUATION
+# ============================================================
+
+def evaluate_selected_model(
+    task,
+    architecture,
+    data
+):
+
+    print("\n" + "=" * 70)
+
+    print(
+        f"FINAL TEST EVALUATION: {task.upper()} | {architecture}"
+    )
+
+    print("=" * 70)
+
+
+
+========== def main (Line 1735) ==========
+# 12. MAIN EXPERIMENT
+# ============================================================
+
+def main():
+
+    experiment_start = datetime.now()
+
+    # Load and validate.
+
+    X, metadata = validate_dataset()
+
+    # Leakage check before training.
+
+    check_participant_leakage(metadata)
+
+    all_validation_rankings = []
+    selected_models = {}

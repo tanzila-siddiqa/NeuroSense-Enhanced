@@ -1,0 +1,49 @@
+{
+    "experiment_name": "NeuroSense Three-Task Deep Learning Comparison",
+    "experiment_date": "2026-11-19T12:18:11.133251",
+    "random_seed": 42,
+    "device": "cpu",
+    "tasks": [
+        "spiral",
+        "circle",
+        "meander"
+    ],
+    "architectures": [
+        "LSTM",
+        "BiLSTM",
+        "GRU",
+        "1D-CNN",
+        "CNN-LSTM",
+        "CNN-BiGRU"
+    ],
+    "total_training_runs": 18,
+    "sequence_length": 128,
+    "input_channels": 9,
+    "batch_size": 16,
+    "maximum_epochs": 80,
+    "early_stopping_patience": 12,
+    "learning_rate": 0.001,
+    "weight_decay": 0.01,
+    "optimizer": "AdamW",
+    "loss": "BCEWithLogitsLoss",
+    "threshold": 0.5,
+    "score_weights": {
+        "sensitivity": 0.2,
+        "specificity": 0.2,
+        "balanced_accuracy": 0.15,
+        "roc_auc": 0.15,
+        "f1_score": 0.1,
+        "brier_skill": 0.1,
+        "accuracy": 0.05,
+        "precision": 0.05
+    },
+    "standardization": "StandardScaler fitted exclusively on training sequences per task",
+    "selection": "Highest weighted validation score among best-validation-loss checkpoints",
+    "synthetic_data_note": "Circle and meander synthetic provenance is preserved and reported.",
+    "clinical_note": "Exploratory research only. Not a clinically validated diagnostic system.",
+    "selected_models": {
+        "spiral": "1D-CNN",
+        "circle": "CNN-LSTM",
+        "meander": "1D-CNN"
+    }
+}
