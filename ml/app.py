@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import asyncio
@@ -8,7 +9,7 @@ from pathlib import Path
 import joblib
 import numpy as np
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 from .callback import post_callback
@@ -23,20 +24,24 @@ BASE_DIR = Path(__file__).resolve().parent
 DATASET_ROOT = Path(
     os.getenv(
         "DATASET_ROOT",
-        "./ml/datasets",
+        str(BASE_DIR / "datasets"),
     )
 )
+
+if not DATASET_ROOT.is_absolute():
+    DATASET_ROOT = (BASE_DIR.parent / DATASET_ROOT).resolve()
 
 MODEL_DIR = Path(
     os.getenv(
         "MODEL_DIR",
-        "ml/models",
+        str(BASE_DIR / "models"),
     )
 )
 
-VOICE_MODEL_PATH = (
-    MODEL_DIR / "voice_model.joblib"
-)
+if not MODEL_DIR.is_absolute():
+    MODEL_DIR = (BASE_DIR.parent / MODEL_DIR).resolve()
+
+VOICE_MODEL_PATH = MODEL_DIR / "voice_model.joblib"
 
 ALLOWED_VOICE_EXTENSIONS = {
     ".wav",
@@ -65,6 +70,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "http://127.0.0.1:8787",
         "http://localhost:8080",
         "http://localhost:8081",
         "http://localhost:5173",
@@ -85,6 +91,12 @@ _drawing_cache = {}
 
 _voice_cache = None
 
+_SPIRAL_MODELS = None
+
+_CIRCLE_MODELS = None
+
+_MEANDER_MODELS = None
+
 
 # ============================================================
 # DRAWING MODEL LOADER
@@ -95,11 +107,22 @@ def _load_drawing(task: str):
 
     task = task.lower().strip()
 
-    if task not in {
-        "spiral",
-        "circle",
-        "meander",
-    }:
+    architecture_map = {
+        "spiral": (
+            "convnext_tiny",
+            "drawing_spiral_convnext_tiny.pt",
+        ),
+        "circle": (
+            "mobilenet_v2",
+            "drawing_circle_mobilenet_v2.pt",
+        ),
+        "meander": (
+            "vgg16",
+            "drawing_meander_vgg16.pt",
+        ),
+    }
+
+    if task not in architecture_map:
         raise ValueError(
             f"Invalid drawing task: {task}"
         )
@@ -110,10 +133,9 @@ def _load_drawing(task: str):
     _drawing_cache.clear()
     gc.collect()
 
-    model_path = (
-        MODEL_DIR
-        / f"drawing_{task}.pt"
-    )
+    architecture, checkpoint_name = architecture_map[task]
+
+    model_path = MODEL_DIR / checkpoint_name
 
     if not model_path.exists():
         raise FileNotFoundError(
@@ -122,55 +144,86 @@ def _load_drawing(task: str):
 
     import torch
     import torch.nn as nn
-    from torchvision.models import resnet18
+    from torchvision import models
 
     print(
-        f"[DRAWING] loading {task} model..."
+        f"[DRAWING] loading {task} model "
+        f"({architecture})...",
+        flush=True,
     )
 
-    try:
-        blob = torch.load(
-            model_path,
-            map_location="cpu",
-            weights_only=False,
+    blob = torch.load(
+        model_path,
+        map_location="cpu",
+        weights_only=True,
+    )
+
+    if blob.get("architecture") != architecture:
+        raise ValueError(
+            f"Architecture mismatch in {checkpoint_name}"
         )
-    except TypeError:
-        blob = torch.load(
-            model_path,
-            map_location="cpu",
+
+    if blob.get("task") != task:
+        raise ValueError(
+            f"Task mismatch in {checkpoint_name}"
         )
 
     classes = blob.get(
         "classes",
-        [
-            "healthy",
-            "parkinson",
-        ],
+        ["healthy", "parkinson"],
     )
 
-    model = resnet18(
-        weights=None
-    )
+    if classes != ["healthy", "parkinson"]:
+        raise ValueError(
+            f"Unexpected class order in {checkpoint_name}: {classes}"
+        )
 
-    model.fc = nn.Linear(
-        model.fc.in_features,
-        len(classes),
-    )
+    if architecture == "convnext_tiny":
 
-    state_dict = blob.get(
-        "state_dict"
-    )
+        model = models.convnext_tiny(
+            weights=None
+        )
+
+        model.classifier[2] = nn.Linear(
+            model.classifier[2].in_features,
+            len(classes),
+        )
+
+    elif architecture == "mobilenet_v2":
+
+        model = models.mobilenet_v2(
+            weights=None
+        )
+
+        model.classifier[1] = nn.Linear(
+            model.classifier[1].in_features,
+            len(classes),
+        )
+
+    elif architecture == "vgg16":
+
+        model = models.vgg16(
+            weights=None
+        )
+
+        model.classifier[6] = nn.Linear(
+            model.classifier[6].in_features,
+            len(classes),
+        )
+
+    else:
+        raise ValueError(
+            f"Unsupported architecture: {architecture}"
+        )
+
+    state_dict = blob.get("state_dict")
 
     if state_dict is None:
         raise ValueError(
-            f"state_dict missing from "
-            f"{model_path.name}"
+            f"state_dict missing from {checkpoint_name}"
         )
 
-    model.load_state_dict(
-        state_dict
-    )
-
+    model.load_state_dict(state_dict)
     model.eval()
 
     _drawing_cache[task] = (
@@ -179,13 +232,86 @@ def _load_drawing(task: str):
     )
 
     print(
-        f"[DRAWING] {task} model loaded"
+        f"[DRAWING] {task} model loaded successfully",
+        flush=True,
     )
 
     return (
         model,
         classes,
     )
+
+
+# ============================================================
+# SPIRAL FUSION MODEL LOADER
+# ============================================================
+
+def _get_spiral_models():
+    global _SPIRAL_MODELS
+
+    if _SPIRAL_MODELS is None:
+
+        from .fusion.spiral_model_inference import (
+            load_spiral_models,
+        )
+
+        print(
+            "[SPIRAL FUSION] Loading image and kinematic models...",
+            flush=True,
+        )
+
+        _SPIRAL_MODELS = load_spiral_models()
+
+        print(
+            "[SPIRAL FUSION] Models loaded successfully.",
+            flush=True,
+        )
+
+    return _SPIRAL_MODELS
+
+
+# ============================================================
+# CIRCLE FUSION MODEL LOADER
+# ============================================================
+
+def _get_circle_models():
+    global _CIRCLE_MODELS
+
+    if _CIRCLE_MODELS is None:
+        from .fusion.circle_model_inference import (
+            load_circle_models,
+        )
+
+        print(
+            "[CIRCLE FUSION] Loading kinematic model...",
+            flush=True,
+        )
+
+        _CIRCLE_MODELS = load_circle_models()
+
+    return _CIRCLE_MODELS
+
+
+# ============================================================
+# MEANDER FUSION MODEL LOADER
+# ============================================================
+
+def _get_meander_models():
+    global _MEANDER_MODELS
+
+    if _MEANDER_MODELS is None:
+        from .fusion.meander_model_inference import (
+            load_meander_models,
+        )
+
+        print(
+            "[MEANDER FUSION] Loading kinematic model...",
+            flush=True,
+        )
+
+        _MEANDER_MODELS = load_meander_models()
+
+    return _MEANDER_MODELS
 
 
 # ============================================================
@@ -236,15 +362,14 @@ def health():
 
     return {
         "ok": True,
-        "dataset_root": str(
-            DATASET_ROOT
-        ),
-        "model_dir": str(
-            MODEL_DIR
-        ),
+        "dataset_root": str(DATASET_ROOT),
+        "model_dir": str(MODEL_DIR),
         "models": models,
         "loaded_drawing_models": list(
             _drawing_cache.keys()
+        ),
+        "spiral_fusion_models_loaded": (
+            _SPIRAL_MODELS is not None
         ),
         "voice_model_loaded": (
             _voice_cache is not None
@@ -260,6 +385,7 @@ def health():
 async def predict_drawing(
     task: str,
     file: UploadFile = File(...),
+    strokes: str | None = Form(None),
 ):
     task = task.lower().strip()
 
@@ -292,79 +418,203 @@ async def predict_drawing(
             io.BytesIO(image_bytes)
         ).convert("RGB")
 
+        # ----------------------------------------------------
+        # SPIRAL: STATIC IMAGE + KINEMATIC FUSION
+        # ----------------------------------------------------
+
+        if task == "spiral":
+
+            if not strokes:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Spiral trajectory data is required.",
+                )
+
+            import json
+
+            try:
+                stroke_data = json.loads(strokes)
+
+            except json.JSONDecodeError:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid Spiral trajectory data.",
+                )
+
+            if not isinstance(stroke_data, list):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Spiral trajectory must be a list.",
+                )
+
+            from .fusion.spiral_model_inference import (
+                predict_spiral,
+            )
+
+            loaded_models = _get_spiral_models()
+
+            result = predict_spiral(
+                image,
+                stroke_data,
+                loaded_models,
+            )
+
+            print(
+                "[SPIRAL FUSION]",
+                {
+                    "static_probability": result["p_static"],
+                    "kinematic_probability": result["p_kinematic"],
+                    "kinematic_confidence": result["kinematic_confidence"],
+                    "static_confidence": result["static_confidence"],
+                    "selected_kinematic_weight": result["selected_kinematic_weight"],
+                    "selected_static_weight": result["selected_static_weight"],
+                    "fused_probability": result["probability"],
+                    "model_disagreement": result["model_disagreement"],
+                    "high_disagreement": result["high_disagreement"],
+                    "inconclusive": result["inconclusive"],
+                    "fusion_method": result["fusion_method"],
+                },
+                flush=True,
+            )
+
+            return {
+                "ok": True,
+                "task": "spiral",
+                "prediction": result["prediction"],
+                "label": result["prediction"],
+                "probability": result["probability"],
+                "confidence": result["confidence"],
+                "p_static": result["p_static"],
+                "p_kinematic": result["p_kinematic"],
+                "weight_comparison": result["weight_comparison"],
+                "selected_kinematic_weight": result["selected_kinematic_weight"],
+                "selected_static_weight": result["selected_static_weight"],
+                "kinematic_confidence": result["kinematic_confidence"],
+                "static_confidence": result["static_confidence"],
+                "fusion_method": result["fusion_method"],
+
+                # Model disagreement information
+                "model_disagreement": result["model_disagreement"],
+                "high_disagreement": result["high_disagreement"],
+                "inconclusive": result["inconclusive"],
+                "status": result["status"],
+
+                "is_demo": False,
+                "disclaimer": (
+                    "AI screening estimate only — "
+                    "not a medical diagnosis."
+                ),
+            }
+
+        # ----------------------------------------------------
+        # CIRCLE AND MEANDER: IMAGE + KINEMATIC FUSION
+        # ----------------------------------------------------
+
+        if not strokes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{task.capitalize()} trajectory data is required.",
+            )
+
+        import json
+
+        try:
+            stroke_data = json.loads(strokes)
+        except json.JSONDecodeError:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid {task.capitalize()} trajectory data.",
+            )
+
+        if not isinstance(stroke_data, list):
+            raise HTTPException(
+                status_code=400,
+                detail="Trajectory data must be a list.",
+            )
+
         transform = transforms.Compose(
             [
-                transforms.Resize(
-                    (224, 224)
-                ),
+                transforms.Resize((224, 224)),
                 transforms.ToTensor(),
                 transforms.Normalize(
-                    mean=[
-                        0.485,
-                        0.456,
-                        0.406,
-                    ],
-                    std=[
-                        0.229,
-                        0.224,
-                        0.225,
-                    ],
+                    mean=[0.485, 0.456, 0.406],
+                    std=[0.229, 0.224, 0.225],
                 ),
             ]
         )
 
-        tensor = transform(
-            image
-        ).unsqueeze(0)
+        tensor = transform(image).unsqueeze(0)
 
-        model, classes = _load_drawing(
-            task
-        )
+        model, classes = _load_drawing(task)
 
         with torch.inference_mode():
+            output = model(tensor)
 
-            output = model(
-                tensor
-            )
-
-            if isinstance(
-                output,
-                tuple,
-            ):
+            if isinstance(output, tuple):
                 output = output[0]
 
-            probability = torch.softmax(
-                output,
-                dim=1,
-            )[0]
+            probabilities = torch.softmax(output, dim=1)[0]
 
-            prediction_index = int(
-                torch.argmax(
-                    probability
-                ).item()
+            p_static = float(probabilities[1].item())
+
+        if task == "circle":
+            from .fusion.circle_model_inference import predict_circle
+
+            loaded_models = _get_circle_models()
+
+            result = predict_circle(
+                image,
+                stroke_data,
+                p_static,
+                loaded_models,
             )
 
-            prediction = classes[
-                prediction_index
-            ]
+        else:
+            from .fusion.meander_model_inference import predict_meander
 
-            parkinson_probability = float(
-                probability[1].item()
+            loaded_models = _get_meander_models()
+
+            result = predict_meander(
+                image,
+                stroke_data,
+                p_static,
+                loaded_models,
             )
 
         print(
-            f"[DRAWING] task={task} "
-            f"prediction={prediction} "
-            f"probability="
-            f"{parkinson_probability:.4f}"
+            f"[{task.upper()} FUSION] "
+            f"prediction={result['prediction']} "
+            f"probability={result['probability']:.4f}",
+            flush=True,
         )
 
         return {
             "ok": True,
             "task": task,
-            "prediction": prediction,
-            "probability": (
-                parkinson_probability
+            "prediction": result["prediction"],
+            "label": result["prediction"],
+            "probability": result["probability"],
+            "confidence": result["confidence"],
+            "p_static": result["p_static"],
+            "p_kinematic": result["p_kinematic"],
+            "weight_comparison": result["weight_comparison"],
+            "selected_kinematic_weight": (
+                result["selected_kinematic_weight"]
+            ),
+            "selected_static_weight": (
+                result["selected_static_weight"]
+            ),
+            "kinematic_confidence": (
+                result["kinematic_confidence"]
+            ),
+            "static_confidence": (
+                result["static_confidence"]
+            ),
+            "fusion_method": result["fusion_method"],
+            "is_demo": False,
+            "disclaimer": (
+                "AI screening estimate only — "
+                "not a medical diagnosis."
             ),
         }
 
@@ -373,7 +623,8 @@ async def predict_drawing(
 
     except Exception as exc:
         print(
-            f"[DRAWING] error: {exc}"
+            f"[DRAWING] error: {exc}",
+            flush=True,
         )
 
         raise HTTPException(
@@ -393,90 +644,57 @@ async def predict_voice(
     """
     Optimized voice inference.
 
-    Flow:
-
-        Browser
-           ↓
-        uploaded bytes
-           ↓
-        FFmpeg / librosa
-           ↓
-        78 features
-           ↓
-        existing SVM
-           ↓
-        result
-
-    No temporary audio file is created.
-
-    IMPORTANT:
     The existing 78-feature representation
     and existing SVM model are preserved.
     """
 
-    filename = (
-        file.filename
-        or "voice.webm"
-    )
+    filename = file.filename or "voice.webm"
 
-    suffix = (
-        Path(filename)
-        .suffix
-        .lower()
-    )
+    suffix = Path(filename).suffix.lower()
 
     if suffix not in ALLOWED_VOICE_EXTENSIONS:
         raise HTTPException(
             status_code=400,
             detail=(
                 "Unsupported voice format. "
-                f"Allowed: "
-                f"{sorted(ALLOWED_VOICE_EXTENSIONS)}"
+                f"Allowed: {sorted(ALLOWED_VOICE_EXTENSIONS)}"
             ),
         )
 
     try:
-        # ----------------------------------------------------
-        # Read uploaded audio directly into memory.
-        # ----------------------------------------------------
-
         audio_bytes = await file.read()
 
         if not audio_bytes:
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    "Voice recording is empty."
-                ),
+                detail="Voice recording is empty.",
             )
 
         print(
-            f"[VOICE] received "
-            f"{filename} "
-            f"({len(audio_bytes)} bytes)"
+            f"[VOICE] received {filename} "
+            f"({len(audio_bytes)} bytes)",
+            flush=True,
         )
-
-        # ----------------------------------------------------
-        # Use the same exact 78-feature extractor.
-        # ----------------------------------------------------
 
         from .voice_features import (
             extract_features_from_bytes,
         )
 
-        # ----------------------------------------------------
-        # Feature extraction is CPU-heavy.
-        # Run it in a worker thread so the FastAPI
-        # event loop is not blocked.
-        # ----------------------------------------------------
-        print("[VOICE DEBUG] Starting feature extraction...", flush=True)
+        print(
+            "[VOICE DEBUG] Starting feature extraction...",
+            flush=True,
+        )
 
         feats = await asyncio.to_thread(
             extract_features_from_bytes,
             audio_bytes,
             suffix,
         )
-        print("[VOICE DEBUG] Feature extraction completed.", flush=True)
+
+        print(
+            "[VOICE DEBUG] Feature extraction completed.",
+            flush=True,
+        )
 
         if feats is None:
             raise ValueError(
@@ -491,12 +709,6 @@ async def predict_voice(
         if feats.ndim != 1:
             feats = feats.reshape(-1)
 
-        # ----------------------------------------------------
-        # HARD compatibility check.
-        #
-        # Existing model expects exactly 78 features.
-        # ----------------------------------------------------
-
         if feats.shape[0] != 78:
             raise ValueError(
                 "Voice feature mismatch: "
@@ -505,10 +717,10 @@ async def predict_voice(
             )
 
         print(
-            "[VOICE] extracted "
-            f"{feats.shape[0]} features"
+            f"[VOICE] extracted {feats.shape[0]} features",
+            flush=True,
         )
-        print("[VOICE DEBUG] Feature count verified.",flush=True)
+
         print(
             "[VOICE DEBUG] feature_stats=",
             {
@@ -517,145 +729,115 @@ async def predict_voice(
                 "mean": float(np.mean(feats)),
                 "std": float(np.std(feats)),
             },
+            flush=True,
         )
 
-        # ----------------------------------------------------
-        # Load existing SVM lazily.
-        # ----------------------------------------------------
         print(
-        "[VOICE DEBUG] Loading voice model...",
-        flush=True
+            "[VOICE DEBUG] Loading voice model...",
+            flush=True,
         )
-        blob = _load_voice()
+
+        loaded_model = _load_voice()
+
         print(
-        "[VOICE DEBUG] Voice model loaded.",
-        flush=True
+            "[VOICE DEBUG] Voice model loaded.",
+            flush=True,
         )
-        pipeline = blob.get(
-            "pipeline"
-        )
+
+        # Support both formats:
+        # 1. A model bundle containing {"pipeline": model, ...}
+        # 2. The raw estimator saved by train_voice.py
+        if isinstance(loaded_model, dict):
+            pipeline = loaded_model.get("pipeline")
+            saved_classes = loaded_model.get(
+                "classes",
+                ["healthy", "parkinson"],
+            )
+        else:
+            pipeline = loaded_model
+            saved_classes = ["healthy", "parkinson"]
 
         if pipeline is None:
             raise ValueError(
                 "Voice model pipeline is missing."
             )
 
-        classes = blob.get(
-            "classes",
-            [
-                "healthy",
-                "parkinson",
-            ],
-        )
+        X = feats.reshape(1, -1)
 
-        # ----------------------------------------------------
-        # Prepare input
-        # ----------------------------------------------------
-
-        X = feats.reshape(
-            1,
-            -1,
-        )
-
-        # ----------------------------------------------------
-        # Prediction
-        # ----------------------------------------------------
         print(
-        "[VOICE DEBUG] Starting SVM prediction...",
-        flush=True
+            "[VOICE DEBUG] Starting voice prediction...",
+            flush=True,
         )
-        prediction_index = int(
-            pipeline.predict(
-                X
-            )[0]
-        )
-        print(
-        "[VOICE DEBUG] SVM prediction completed.",
-        flush=True
-        )
-        prediction = classes[
-            prediction_index
-        ]
 
-        # ----------------------------------------------------
-        # Probability
-        # ----------------------------------------------------
+        predicted_value = pipeline.predict(X)[0]
 
-        probability = None
         print(
-        "[VOICE DEBUG] Checking probability...",
-        flush=True
+            "[VOICE DEBUG] Voice prediction completed.",
+            flush=True,
         )
-        if hasattr(
-            pipeline,
-            "predict_proba",
-        ):
-            probabilities = (
-                pipeline.predict_proba(
-                    X
-                )[0]
+
+        # The training script uses:
+        # healthy = 0, parkinson = 1.
+        # Prefer the estimator's actual class labels.
+        model_classes = list(
+            getattr(pipeline, "classes_", saved_classes)
+        )
+
+        parkinson_index = None
+
+        for index, class_value in enumerate(model_classes):
+            class_text = str(class_value).strip().lower()
+
+            if class_text in {"1", "parkinson", "parkinsons", "pd"}:
+                parkinson_index = index
+                break
+
+        if parkinson_index is None:
+            raise ValueError(
+                "Unable to identify the Parkinson's class "
+                f"in model classes: {model_classes}"
             )
 
-            parkinson_index = None
+        probability = None
+        confidence = None
 
-            for (
-                index,
-                class_name,
-            ) in enumerate(classes):
+        if hasattr(pipeline, "predict_proba"):
+            probabilities = pipeline.predict_proba(X)[0]
 
-                if (
-                    str(
-                        class_name
-                    ).lower()
-                    == "parkinson"
-                ):
-                    parkinson_index = (
-                        index
-                    )
-                    break
+            probability = float(
+                probabilities[parkinson_index]
+            )
 
-            if (
-                parkinson_index
-                is not None
-            ):
-                probability = float(
-                    probabilities[
-                        parkinson_index
-                    ]
-                )
+            # Maximum calibrated class probability, returned
+            # separately for confidence-based Stage 2 fusion.
+            confidence = float(np.max(probabilities))
 
             print(
                 "[VOICE DEBUG] probabilities=",
                 probabilities.tolist(),
+                flush=True,
             )
+        else:
+            # Fallback for a model without predict_proba.
+            predicted_text = str(predicted_value).strip().lower()
+            is_parkinson = predicted_text in {
+                "1", "parkinson", "parkinsons", "pd"
+            }
+            probability = 1.0 if is_parkinson else 0.0
+            confidence = 1.0
 
-        # ----------------------------------------------------
-        # Fallback
-        # ----------------------------------------------------
-
-        if probability is None:
-
-            if (
-                str(
-                    prediction
-                ).lower()
-                == "parkinson"
-            ):
-                probability = 1.0
-
-            else:
-                probability = 0.0
+        prediction_text = str(predicted_value).strip().lower()
+        if prediction_text in {"1", "parkinson", "parkinsons", "pd"}:
+            prediction = "parkinson"
+        else:
+            prediction = "healthy"
 
         print(
             "[VOICE] prediction="
             f"{prediction} "
-            f"probability="
-            f"{probability:.4f}"
+            f"probability={probability:.4f}",
+            flush=True,
         )
-
-        # ----------------------------------------------------
-        # Screening band
-        # ----------------------------------------------------
 
         if probability < 0.70:
             screening_band = {
@@ -675,21 +857,16 @@ async def predict_voice(
                 "label": "Higher screening score",
             }
 
-        # ----------------------------------------------------
-        # FINAL RESPONSE
-        # ----------------------------------------------------
-
         return {
             "ok": True,
             "modality": "voice",
             "prediction": prediction,
             "label": prediction,
             "probability": probability,
+            "confidence": confidence,
             "screening_score": probability,
             "screening_band": screening_band,
-            "feature_count": int(
-                feats.shape[0]
-            ),
+            "feature_count": int(feats.shape[0]),
             "is_demo": False,
             "disclaimer": (
                 "AI screening estimate only — "
@@ -702,7 +879,8 @@ async def predict_voice(
 
     except Exception as exc:
         print(
-            f"[VOICE] error: {exc}"
+            f"[VOICE] error: {exc}",
+            flush=True,
         )
 
         raise HTTPException(
@@ -727,9 +905,7 @@ async def train():
     """
 
     try:
-        from .train_voice import (
-            train,
-        )
+        from .train_voice import train
 
         result = await asyncio.to_thread(
             train,
@@ -744,7 +920,8 @@ async def train():
 
     except Exception as exc:
         print(
-            f"[TRAIN] error: {exc}"
+            f"[TRAIN] error: {exc}",
+            flush=True,
         )
 
         raise HTTPException(
