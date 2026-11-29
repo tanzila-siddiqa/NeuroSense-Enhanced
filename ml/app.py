@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import asyncio
@@ -22,20 +21,14 @@ from .callback import post_callback
 BASE_DIR = Path(__file__).resolve().parent
 
 DATASET_ROOT = Path(
-    os.getenv(
-        "DATASET_ROOT",
-        str(BASE_DIR / "datasets"),
-    )
+    os.getenv("DATASET_ROOT", str(BASE_DIR / "datasets"))
 )
 
 if not DATASET_ROOT.is_absolute():
     DATASET_ROOT = (BASE_DIR.parent / DATASET_ROOT).resolve()
 
 MODEL_DIR = Path(
-    os.getenv(
-        "MODEL_DIR",
-        str(BASE_DIR / "models"),
-    )
+    os.getenv("MODEL_DIR", str(BASE_DIR / "models"))
 )
 
 if not MODEL_DIR.is_absolute():
@@ -67,19 +60,47 @@ app = FastAPI(
 # CORS
 # ============================================================
 
+# Known frontend origins
+ALLOWED_ORIGINS = [
+    "http://127.0.0.1:8787",
+    "http://localhost:8787",
+    "http://localhost:8080",
+    "http://localhost:8081",
+    "http://localhost:5173",
+    "https://neurosense1.vercel.app",
+    "https://neurosense1-h4k7bcadr-tasmiya-a.vercel.app",
+]
+
+# Allow additional origins through Render environment variables.
+# Example:
+# CORS_ORIGINS=https://example.vercel.app,http://localhost:3000
+
+extra_origins = os.getenv("CORS_ORIGINS", "")
+
+if extra_origins:
+    ALLOWED_ORIGINS.extend(
+        origin.strip()
+        for origin in extra_origins.split(",")
+        if origin.strip()
+    )
+
+# Remove duplicate origins
+ALLOWED_ORIGINS = list(dict.fromkeys(ALLOWED_ORIGINS))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://127.0.0.1:8787",
-        "http://localhost:8080",
-        "http://localhost:8081",
-        "http://localhost:5173",
-        "https://neurosense1.vercel.app",
-        "https://neurosense1-h4k7bcadr-tasmiya-a.vercel.app",
-    ],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    max_age=600,
+)
+
+print(
+    "[CORS] Allowed origins:",
+    ALLOWED_ORIGINS,
+    flush=True,
 )
 
 
@@ -88,13 +109,10 @@ app.add_middleware(
 # ============================================================
 
 _drawing_cache = {}
-
 _voice_cache = None
 
 _SPIRAL_MODELS = None
-
 _CIRCLE_MODELS = None
-
 _MEANDER_MODELS = None
 
 
@@ -123,9 +141,7 @@ def _load_drawing(task: str):
     }
 
     if task not in architecture_map:
-        raise ValueError(
-            f"Invalid drawing task: {task}"
-        )
+        raise ValueError(f"Invalid drawing task: {task}")
 
     if task in _drawing_cache:
         return _drawing_cache[task]
@@ -134,7 +150,6 @@ def _load_drawing(task: str):
     gc.collect()
 
     architecture, checkpoint_name = architecture_map[task]
-
     model_path = MODEL_DIR / checkpoint_name
 
     if not model_path.exists():
@@ -147,8 +162,7 @@ def _load_drawing(task: str):
     from torchvision import models
 
     print(
-        f"[DRAWING] loading {task} model "
-        f"({architecture})...",
+        f"[DRAWING] loading {task} model ({architecture})...",
         flush=True,
     )
 
@@ -179,10 +193,7 @@ def _load_drawing(task: str):
         )
 
     if architecture == "convnext_tiny":
-
-        model = models.convnext_tiny(
-            weights=None
-        )
+        model = models.convnext_tiny(weights=None)
 
         model.classifier[2] = nn.Linear(
             model.classifier[2].in_features,
@@ -190,10 +201,7 @@ def _load_drawing(task: str):
         )
 
     elif architecture == "mobilenet_v2":
-
-        model = models.mobilenet_v2(
-            weights=None
-        )
+        model = models.mobilenet_v2(weights=None)
 
         model.classifier[1] = nn.Linear(
             model.classifier[1].in_features,
@@ -201,10 +209,7 @@ def _load_drawing(task: str):
         )
 
     elif architecture == "vgg16":
-
-        model = models.vgg16(
-            weights=None
-        )
+        model = models.vgg16(weights=None)
 
         model.classifier[6] = nn.Linear(
             model.classifier[6].in_features,
@@ -226,20 +231,14 @@ def _load_drawing(task: str):
     model.load_state_dict(state_dict)
     model.eval()
 
-    _drawing_cache[task] = (
-        model,
-        classes,
-    )
+    _drawing_cache[task] = (model, classes)
 
     print(
         f"[DRAWING] {task} model loaded successfully",
         flush=True,
     )
 
-    return (
-        model,
-        classes,
-    )
+    return model, classes
 
 
 # ============================================================
@@ -250,7 +249,6 @@ def _get_spiral_models():
     global _SPIRAL_MODELS
 
     if _SPIRAL_MODELS is None:
-
         from .fusion.spiral_model_inference import (
             load_spiral_models,
         )
@@ -326,21 +324,14 @@ def _load_voice():
 
     if not VOICE_MODEL_PATH.exists():
         raise FileNotFoundError(
-            "Voice model not found: "
-            f"{VOICE_MODEL_PATH}"
+            f"Voice model not found: {VOICE_MODEL_PATH}"
         )
 
-    print(
-        "[VOICE] loading voice model..."
-    )
+    print("[VOICE] loading voice model...", flush=True)
 
-    _voice_cache = joblib.load(
-        VOICE_MODEL_PATH
-    )
+    _voice_cache = joblib.load(VOICE_MODEL_PATH)
 
-    print(
-        "[VOICE] voice model loaded"
-    )
+    print("[VOICE] voice model loaded", flush=True)
 
     return _voice_cache
 
@@ -365,9 +356,7 @@ def health():
         "dataset_root": str(DATASET_ROOT),
         "model_dir": str(MODEL_DIR),
         "models": models,
-        "loaded_drawing_models": list(
-            _drawing_cache.keys()
-        ),
+        "loaded_drawing_models": list(_drawing_cache.keys()),
         "spiral_fusion_models_loaded": (
             _SPIRAL_MODELS is not None
         ),
@@ -389,11 +378,7 @@ async def predict_drawing(
 ):
     task = task.lower().strip()
 
-    if task not in {
-        "spiral",
-        "circle",
-        "meander",
-    }:
+    if task not in {"spiral", "circle", "meander"}:
         raise HTTPException(
             status_code=400,
             detail="Invalid drawing task.",
@@ -409,6 +394,7 @@ async def predict_drawing(
             )
 
         import io
+        import json
 
         from PIL import Image
         import torch
@@ -423,18 +409,14 @@ async def predict_drawing(
         # ----------------------------------------------------
 
         if task == "spiral":
-
             if not strokes:
                 raise HTTPException(
                     status_code=400,
                     detail="Spiral trajectory data is required.",
                 )
 
-            import json
-
             try:
                 stroke_data = json.loads(strokes)
-
             except json.JSONDecodeError:
                 raise HTTPException(
                     status_code=400,
@@ -492,13 +474,10 @@ async def predict_drawing(
                 "kinematic_confidence": result["kinematic_confidence"],
                 "static_confidence": result["static_confidence"],
                 "fusion_method": result["fusion_method"],
-
-                # Model disagreement information
                 "model_disagreement": result["model_disagreement"],
                 "high_disagreement": result["high_disagreement"],
                 "inconclusive": result["inconclusive"],
                 "status": result["status"],
-
                 "is_demo": False,
                 "disclaimer": (
                     "AI screening estimate only — "
@@ -513,10 +492,10 @@ async def predict_drawing(
         if not strokes:
             raise HTTPException(
                 status_code=400,
-                detail=f"{task.capitalize()} trajectory data is required.",
+                detail=(
+                    f"{task.capitalize()} trajectory data is required."
+                ),
             )
-
-        import json
 
         try:
             stroke_data = json.loads(strokes)
@@ -558,7 +537,9 @@ async def predict_drawing(
             p_static = float(probabilities[1].item())
 
         if task == "circle":
-            from .fusion.circle_model_inference import predict_circle
+            from .fusion.circle_model_inference import (
+                predict_circle,
+            )
 
             loaded_models = _get_circle_models()
 
@@ -570,7 +551,9 @@ async def predict_drawing(
             )
 
         else:
-            from .fusion.meander_model_inference import predict_meander
+            from .fusion.meander_model_inference import (
+                predict_meander,
+            )
 
             loaded_models = _get_meander_models()
 
@@ -642,14 +625,16 @@ async def predict_voice(
     file: UploadFile = File(...),
 ):
     """
-    Optimized voice inference.
+    Voice inference using the existing calibrated SVM model.
 
-    The existing 78-feature representation
-    and existing SVM model are preserved.
+    Preserves:
+    - Existing 78-feature extraction
+    - Existing voice model
+    - Existing response structure
+    - Existing screening bands
     """
 
     filename = file.filename or "voice.webm"
-
     suffix = Path(filename).suffix.lower()
 
     if suffix not in ALLOWED_VOICE_EXTENSIONS:
@@ -662,6 +647,10 @@ async def predict_voice(
         )
 
     try:
+        # ----------------------------------------------------
+        # READ AUDIO
+        # ----------------------------------------------------
+
         audio_bytes = await file.read()
 
         if not audio_bytes:
@@ -675,6 +664,10 @@ async def predict_voice(
             f"({len(audio_bytes)} bytes)",
             flush=True,
         )
+
+        # ----------------------------------------------------
+        # FEATURE EXTRACTION
+        # ----------------------------------------------------
 
         from .voice_features import (
             extract_features_from_bytes,
@@ -691,11 +684,6 @@ async def predict_voice(
             suffix,
         )
 
-        print(
-            "[VOICE DEBUG] Feature extraction completed.",
-            flush=True,
-        )
-
         if feats is None:
             raise ValueError(
                 "Feature extraction returned None."
@@ -704,10 +692,7 @@ async def predict_voice(
         feats = np.asarray(
             feats,
             dtype=np.float32,
-        )
-
-        if feats.ndim != 1:
-            feats = feats.reshape(-1)
+        ).reshape(-1)
 
         if feats.shape[0] != 78:
             raise ValueError(
@@ -732,91 +717,157 @@ async def predict_voice(
             flush=True,
         )
 
+        # ----------------------------------------------------
+        # LOAD EXISTING CALIBRATED SVM MODEL
+        # ----------------------------------------------------
+
         print(
             "[VOICE DEBUG] Loading voice model...",
             flush=True,
         )
 
-        blob = _load_voice()
+        model = _load_voice()
 
         print(
             "[VOICE DEBUG] Voice model loaded.",
             flush=True,
         )
 
-        pipeline = blob.get("pipeline")
+        # The joblib file contains the estimator directly,
+        # not a dictionary containing a "pipeline" key.
 
-        if pipeline is None:
-            raise ValueError(
-                "Voice model pipeline is missing."
+        if not hasattr(model, "predict"):
+            raise TypeError(
+                "Loaded voice model does not support predict()."
             )
 
-        classes = blob.get(
-            "classes",
-            ["healthy", "parkinson"],
-        )
+        if not hasattr(model, "classes_"):
+            raise ValueError(
+                "Loaded voice model does not expose classes_."
+            )
 
         X = feats.reshape(1, -1)
 
+        classes = list(model.classes_)
+
         print(
-            "[VOICE DEBUG] Starting SVM prediction...",
+            "[VOICE DEBUG] Model classes:",
+            classes,
             flush=True,
         )
 
-        prediction_index = int(
-            pipeline.predict(X)[0]
-        )
+        # ----------------------------------------------------
+        # PREDICTION
+        # ----------------------------------------------------
 
         print(
-            "[VOICE DEBUG] SVM prediction completed.",
+            "[VOICE DEBUG] Starting calibrated SVM prediction...",
             flush=True,
         )
 
-        prediction = classes[prediction_index]
+        predicted_class = model.predict(X)[0]
+
+        print(
+            "[VOICE DEBUG] Prediction completed:",
+            predicted_class,
+            flush=True,
+        )
+
+        # ----------------------------------------------------
+        # MAP PREDICTED CLASS
+        # ----------------------------------------------------
+
+        def normalize_class(value):
+            return (
+                str(value)
+                .strip()
+                .lower()
+                .replace("_", " ")
+                .replace("-", " ")
+            )
+
+        predicted_name = normalize_class(predicted_class)
+
+        if predicted_name in {
+            "healthy",
+            "hc",
+            "control",
+            "normal",
+        }:
+            prediction = "healthy"
+
+        elif predicted_name in {
+            "parkinson",
+            "parkinsons",
+            "parkinson's",
+            "pd",
+            "1",
+        }:
+            prediction = "parkinson"
+
+        elif predicted_name in {"0"}:
+            prediction = "healthy"
+
+        else:
+            raise ValueError(
+                f"Unrecognized voice model class: {predicted_class}. "
+                f"Available classes: {classes}"
+            )
+
+        # ----------------------------------------------------
+        # PREDICTION PROBABILITY
+        # ----------------------------------------------------
 
         probability = None
 
         print(
-            "[VOICE DEBUG] Checking probability...",
+            "[VOICE DEBUG] Calculating prediction probability...",
             flush=True,
         )
 
-        if hasattr(pipeline, "predict_proba"):
-
-            probabilities = pipeline.predict_proba(X)[0]
+        if hasattr(model, "predict_proba"):
+            probabilities = model.predict_proba(X)[0]
 
             parkinson_index = None
 
             for index, class_name in enumerate(classes):
+                normalized_name = normalize_class(class_name)
 
-                if str(class_name).lower() == "parkinson":
+                if normalized_name in {
+                    "parkinson",
+                    "parkinsons",
+                    "parkinson's",
+                    "pd",
+                    "1",
+                }:
                     parkinson_index = index
                     break
 
-            if parkinson_index is not None:
-                probability = float(
-                    probabilities[parkinson_index]
+            if parkinson_index is None:
+                raise ValueError(
+                    "Could not identify the Parkinson's class "
+                    f"in model classes: {classes}"
                 )
 
+            probability = float(
+                probabilities[parkinson_index]
+            )
+
             print(
-                "[VOICE DEBUG] probabilities=",
+                "[VOICE DEBUG] probabilities:",
                 probabilities.tolist(),
                 flush=True,
             )
 
-        if probability is None:
+        else:
+            raise ValueError(
+                "The loaded calibrated model does not support "
+                "predict_proba()."
+            )
 
-            if str(prediction).lower() == "parkinson":
-                probability = 1.0
-            else:
-                probability = 0.0
-
-        print(
-            "[VOICE] prediction="
-            f"{prediction} "
-            f"probability={probability:.4f}",
-            flush=True,
-        )
+        # ----------------------------------------------------
+        # SCREENING BAND
+        # ----------------------------------------------------
 
         if probability < 0.70:
             screening_band = {
@@ -835,6 +886,17 @@ async def predict_voice(
                 "key": "higher",
                 "label": "Higher screening score",
             }
+
+        # ----------------------------------------------------
+        # FINAL RESULT
+        # ----------------------------------------------------
+
+        print(
+            "[VOICE] prediction="
+            f"{prediction} "
+            f"probability={probability:.4f}",
+            flush=True,
+        )
 
         return {
             "ok": True,
